@@ -98,12 +98,22 @@ struct BlockRelocation {
     BlockRelocationType type;
 };
 
+/// A host pointer loaded into a register by a MOVZ and three MOVKs, see EmitAbsolutePointer.
+struct AbsoluteRelocation {
+    std::ptrdiff_t code_offset;
+    u64 pointer;
+};
+
 struct EmittedBlockInfo {
     CodePtr entry_point;
     size_t size;
     std::vector<Relocation> relocations;
     tsl::robin_map<IR::LocationDescriptor, std::vector<BlockRelocation>> block_relocations;
     tsl::robin_map<std::ptrdiff_t, FastmemPatchInfo> fastmem_patch_info;
+    std::vector<AbsoluteRelocation> absolute_relocations;
+    /// The code holds host addresses that none of the above account for: it only works where
+    /// and when it was emitted
+    bool position_dependent = false;
 };
 
 struct EmitConfig {
@@ -164,6 +174,9 @@ struct EmitConfig {
 };
 
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager);
+
+/// Writes the four instructions that load a host pointer into a register, see AbsoluteRelocation.
+void WriteAbsolutePointer(u32* instructions, int reg_index, u64 pointer);
 
 template<IR::Opcode op>
 void EmitIR(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);

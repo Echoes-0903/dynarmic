@@ -26,6 +26,9 @@ static void EmitCoprocessorException() {
 static void CallCoprocCallback(oaknut::CodeGenerator& code, EmitContext& ctx, A32::Coprocessor::Callback callback, IR::Inst* inst = nullptr, std::optional<Argument::copyable_reference> arg0 = {}, std::optional<Argument::copyable_reference> arg1 = {}) {
     ctx.reg_alloc.PrepareForCall({}, arg0, arg1);
 
+    // The function and its argument are host addresses nothing is known about
+    ctx.ebi.position_dependent = true;
+
     if (callback.user_arg) {
         code.MOV(X0, reinterpret_cast<u64>(*callback.user_arg));
     }
@@ -97,7 +100,7 @@ void EmitIR<IR::Opcode::A32CoprocSendOneWord>(oaknut::CodeGenerator& code, EmitC
         auto Wvalue = ctx.reg_alloc.ReadW(args[1]);
         RegAlloc::Realize(Wvalue);
 
-        code.MOV(Xscratch0, reinterpret_cast<u64>(*destination_ptr));
+        EmitAbsolutePointer(code, ctx, Xscratch0, reinterpret_cast<u64>(*destination_ptr));
         code.STR(Wvalue, Xscratch0);
 
         return;
@@ -139,8 +142,8 @@ void EmitIR<IR::Opcode::A32CoprocSendTwoWords>(oaknut::CodeGenerator& code, Emit
         auto Wvalue2 = ctx.reg_alloc.ReadW(args[2]);
         RegAlloc::Realize(Wvalue1, Wvalue2);
 
-        code.MOV(Xscratch0, reinterpret_cast<u64>((*destination_ptrs)[0]));
-        code.MOV(Xscratch1, reinterpret_cast<u64>((*destination_ptrs)[1]));
+        EmitAbsolutePointer(code, ctx, Xscratch0, reinterpret_cast<u64>((*destination_ptrs)[0]));
+        EmitAbsolutePointer(code, ctx, Xscratch1, reinterpret_cast<u64>((*destination_ptrs)[1]));
         code.STR(Wvalue1, Xscratch0);
         code.STR(Wvalue2, Xscratch1);
 
@@ -183,7 +186,7 @@ void EmitIR<IR::Opcode::A32CoprocGetOneWord>(oaknut::CodeGenerator& code, EmitCo
         auto Wvalue = ctx.reg_alloc.WriteW(inst);
         RegAlloc::Realize(Wvalue);
 
-        code.MOV(Xscratch0, reinterpret_cast<u64>(*source_ptr));
+        EmitAbsolutePointer(code, ctx, Xscratch0, reinterpret_cast<u64>(*source_ptr));
         code.LDR(Wvalue, Xscratch0);
 
         return;
@@ -222,8 +225,8 @@ void EmitIR<IR::Opcode::A32CoprocGetTwoWords>(oaknut::CodeGenerator& code, EmitC
         auto Xvalue = ctx.reg_alloc.WriteX(inst);
         RegAlloc::Realize(Xvalue);
 
-        code.MOV(Xscratch0, reinterpret_cast<u64>((*source_ptrs)[0]));
-        code.MOV(Xscratch1, reinterpret_cast<u64>((*source_ptrs)[1]));
+        EmitAbsolutePointer(code, ctx, Xscratch0, reinterpret_cast<u64>((*source_ptrs)[0]));
+        EmitAbsolutePointer(code, ctx, Xscratch1, reinterpret_cast<u64>((*source_ptrs)[1]));
         code.LDR(Xvalue, Xscratch0);
         code.LDR(Wscratch1, Xscratch1);
         code.BFI(Xvalue, Xscratch1, 32, 32);

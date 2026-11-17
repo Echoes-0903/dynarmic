@@ -5,6 +5,8 @@
 
 #include "dynarmic/backend/arm64/emit_arm64.h"
 
+#include <array>
+
 #include <oaknut/oaknut.hpp>
 
 #include "dynarmic/backend/arm64/abi.h"
@@ -265,6 +267,25 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
 
     ebi.size = code.xptr<CodePtr>() - ebi.entry_point;
     return ebi;
+}
+
+void WriteAbsolutePointer(u32* instructions, int reg_index, u64 pointer) {
+    // MOVZ Xd, #imm16 followed by MOVK Xd, #imm16, LSL #16 / #32 / #48
+    for (u32 part = 0; part < 4; part++) {
+        const u32 opcode = part == 0 ? 0xD2800000 : 0xF2800000;
+        const u32 imm16 = static_cast<u32>((pointer >> (16 * part)) & 0xFFFF);
+        instructions[part] = opcode | (part << 21) | (imm16 << 5) | static_cast<u32>(reg_index);
+    }
+}
+
+void EmitAbsolutePointer(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg reg, u64 pointer) {
+    ctx.ebi.absolute_relocations.emplace_back(AbsoluteRelocation{code.xptr<CodePtr>() - ctx.ebi.entry_point, pointer});
+
+    std::array<u32, 4> instructions;
+    WriteAbsolutePointer(instructions.data(), reg.index(), pointer);
+    for (const u32 instruction : instructions) {
+        code.dw(instruction);
+    }
 }
 
 void EmitRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, LinkTarget link_target) {

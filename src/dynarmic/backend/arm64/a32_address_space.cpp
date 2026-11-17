@@ -5,6 +5,12 @@
 
 #include "dynarmic/backend/arm64/a32_address_space.h"
 
+#include <cstring>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
 #include "dynarmic/backend/arm64/a32_jitstate.h"
 #include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/devirtualize.h"
@@ -412,6 +418,206 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
 
         .very_verbose_debugging_output = conf.very_verbose_debugging_output,
     };
+}
+
+namespace {
+
+// A stored block: this header, then the guest code it was translated from (num_guest_words
+// 32-bit words), the relocations (offset and target), the block relocations (for each of
+// num_block_targets locations: the location, a count, and that many pairs of offset and type),
+// the absolute relocations (offset and identifier of the pointer) and the host code.
+struct StoredBlockHeader {
+    u32 magic;
+    u32 start_pc;
+    u32 end_pc;
+    u32 num_guest_words;
+    u32 num_relocations;
+    u32 num_block_targets;
+    u32 num_absolute_relocations;
+    u32 code_size;
+};
+
+// Changes with what a stored block looks like and with what the code of a block relies on
+constexpr u32 STORED_BLOCK_MAGIC = 0x31424A44;  // "DJB1"
+
+class BlockWriter {
+public:
+    template<typename T>
+    void Write(const T& value) {
+        const auto* bytes = reinterpret_cast<const std::byte*>(&value);
+        data.insert(data.end(), bytes, bytes + sizeof(T));
+    }
+
+    void WriteBytes(const void* bytes, size_t size) {
+        const auto* begin = static_cast<const std::byte*>(bytes);
+        data.insert(data.end(), begin, begin + size);
+    }
+
+    std::vector<std::byte> data;
+};
+
+class BlockReader {
+public:
+    explicit BlockReader(std::span<const std::byte> data)
+            : data(data) {}
+
+    template<typename T>
+    bool Read(T& value) {
+        if (data.size() - position < sizeof(T)) {
+            return false;
+        }
+        std::memcpy(&value, data.data() + position, sizeof(T));
+        position += sizeof(T);
+        return true;
+    }
+
+    std::span<const std::byte> ReadBytes(size_t size) {
+        if (data.size() - position < size) {
+            return {};
+        }
+        const auto bytes = data.subspan(position, size);
+        position += size;
+        return bytes;
+    }
+
+private:
+    std::span<const std::byte> data;
+    size_t position = 0;
+};
+
+}  // namespace
+
+bool A32AddressSpace::ReadGuestCode(u32 start_pc, u32 end_pc, std::vector<u32>& words) const {
+    words.clear();
+    if (end_pc <= start_pc) {
+        return false;
+    }
+    for (u64 address = start_pc & ~u32(3); address < end_pc; address += 4) {
+        const std::optional<u32> word = conf.callbacks->MemoryReadCode(static_cast<u32>(address));
+        if (!word) {
+            return false;
+        }
+        words.push_back(*word);
+    }
+    return true;
+}
+
+void A32AddressSpace::StoreInCodeCache(const IR::Block& block, const EmittedBlockInfo& block_info) {
+    if (!conf.code_cache || block_info.position_dependent || !block_info.fastmem_patch_info.empty()) {
+        return;
+    }
+
+    const A32::LocationDescriptor descriptor{block.Location()};
+    const A32::LocationDescriptor end_location{block.EndLocation()};
+    std::vector<u32> guest_words;
+    if (!ReadGuestCode(descriptor.PC(), end_location.PC(), guest_words)) {
+        return;
+    }
+
+    std::vector<std::pair<s32, u64>> absolute_relocations;
+    for (const AbsoluteRelocation& relocation : block_info.absolute_relocations) {
+        const std::optional<u64> id = conf.code_cache->PointerToId(relocation.pointer);
+        if (!id) {
+            return;
+        }
+        absolute_relocations.emplace_back(static_cast<s32>(relocation.code_offset), *id);
+    }
+
+    BlockWriter writer;
+    writer.Write(StoredBlockHeader{
+        .magic = STORED_BLOCK_MAGIC,
+        .start_pc = descriptor.PC(),
+        .end_pc = end_location.PC(),
+        .num_guest_words = static_cast<u32>(guest_words.size()),
+        .num_relocations = static_cast<u32>(block_info.relocations.size()),
+        .num_block_targets = static_cast<u32>(block_info.block_relocations.size()),
+        .num_absolute_relocations = static_cast<u32>(absolute_relocations.size()),
+        .code_size = static_cast<u32>(block_info.size),
+    });
+    writer.WriteBytes(guest_words.data(), guest_words.size() * sizeof(u32));
+    for (const Relocation& relocation : block_info.relocations) {
+        writer.Write(static_cast<s32>(relocation.code_offset));
+        writer.Write(static_cast<u32>(relocation.target));
+    }
+    for (const auto& [target, list] : block_info.block_relocations) {
+        writer.Write(target.Value());
+        writer.Write(static_cast<u32>(list.size()));
+        for (const BlockRelocation& relocation : list) {
+            writer.Write(static_cast<s32>(relocation.code_offset));
+            writer.Write(static_cast<u32>(relocation.type));
+        }
+    }
+    for (const auto& [offset, id] : absolute_relocations) {
+        writer.Write(offset);
+        writer.Write(id);
+    }
+    writer.WriteBytes(block_info.entry_point, block_info.size);
+
+    conf.code_cache->Store(block.Location().Value(), writer.data);
+}
+
+CodePtr A32AddressSpace::EmitFromCodeCache(IR::LocationDescriptor descriptor) {
+    if (!conf.code_cache) {
+        return nullptr;
+    }
+
+    std::vector<u32> guest_words;
+    for (size_t index = 0;; index++) {
+        const std::span<const std::byte> stored = conf.code_cache->Lookup(descriptor.Value(), index);
+        if (stored.empty()) {
+            return nullptr;
+        }
+
+        BlockReader reader{stored};
+        StoredBlockHeader header;
+        if (!reader.Read(header) || header.magic != STORED_BLOCK_MAGIC || header.start_pc != A32::LocationDescriptor{descriptor}.PC()) {
+            continue;
+        }
+
+        // Only code made from what is in guest memory now is of use
+        const auto stored_words = reader.ReadBytes(header.num_guest_words * sizeof(u32));
+        if (stored_words.empty() || !ReadGuestCode(header.start_pc, header.end_pc, guest_words) || guest_words.size() != header.num_guest_words || std::memcmp(guest_words.data(), stored_words.data(), stored_words.size()) != 0) {
+            continue;
+        }
+
+        EmittedBlockInfo block_info{};
+        bool valid = true;
+        for (u32 i = 0; i < header.num_relocations && valid; i++) {
+            s32 offset;
+            u32 target;
+            valid = reader.Read(offset) && reader.Read(target) && offset >= 0 && static_cast<u32>(offset) + 4 <= header.code_size && target <= static_cast<u32>(LinkTarget::GetTicksRemaining);
+            block_info.relocations.emplace_back(Relocation{offset, static_cast<LinkTarget>(target)});
+        }
+        for (u32 i = 0; i < header.num_block_targets && valid; i++) {
+            u64 target;
+            u32 count;
+            valid = reader.Read(target) && reader.Read(count);
+            std::vector<BlockRelocation>& list = block_info.block_relocations[IR::LocationDescriptor{target}];
+            for (u32 j = 0; j < count && valid; j++) {
+                s32 offset;
+                u32 type;
+                valid = reader.Read(offset) && reader.Read(type) && offset >= 0 && static_cast<u32>(offset) + 8 <= header.code_size && type <= static_cast<u32>(BlockRelocationType::MoveToScratch1);
+                list.emplace_back(BlockRelocation{offset, static_cast<BlockRelocationType>(type)});
+            }
+        }
+        for (u32 i = 0; i < header.num_absolute_relocations && valid; i++) {
+            s32 offset;
+            u64 id;
+            valid = reader.Read(offset) && reader.Read(id) && offset >= 0 && static_cast<u32>(offset) + 16 <= header.code_size;
+            const std::optional<u64> pointer = valid ? conf.code_cache->IdToPointer(id) : std::nullopt;
+            valid = valid && pointer.has_value();
+            block_info.absolute_relocations.emplace_back(AbsoluteRelocation{offset, pointer.value_or(0)});
+        }
+        const auto stored_code = reader.ReadBytes(header.code_size);
+        if (!valid || stored_code.empty() || header.code_size % 4 != 0) {
+            continue;
+        }
+
+        const CodePtr entry_point = EmitStoredBlock(descriptor, stored_code, std::move(block_info));
+        const auto range = boost::icl::discrete_interval<u32>::closed(header.start_pc, header.end_pc - 1);
+        block_ranges.AddRange(range, descriptor);
+        return entry_point;
+    }
 }
 
 void A32AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {

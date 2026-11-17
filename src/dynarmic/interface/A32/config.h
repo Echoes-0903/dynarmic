@@ -13,6 +13,7 @@
 
 #include "dynarmic/frontend/A32/translate/translate_callbacks.h"
 #include "dynarmic/interface/A32/arch_version.h"
+#include "dynarmic/interface/code_cache.h"
 #include "dynarmic/interface/optimization_flags.h"
 
 namespace Dynarmic {
@@ -237,6 +238,10 @@ struct UserConfig {
     // Minimum size is about 8MiB. Maximum size is about 128MiB (arm64 host) or 2GiB (x64 host).
     // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
     size_t code_cache_size = 128 * 1024 * 1024;  // bytes
+
+    /// Where translated blocks are kept for reuse, see CodeCache. Optional.
+    /// Only the arm64 backend uses it. It has to outlive the Jit.
+    CodeCache* code_cache = nullptr;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;

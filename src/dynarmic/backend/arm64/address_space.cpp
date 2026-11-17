@@ -4,6 +4,8 @@
  */
 
 #include <cstdio>
+#include <cstring>
+#include <span>
 
 #include <mcl/bit_cast.hpp>
 
@@ -62,6 +64,10 @@ CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
 
 CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
     if (CodePtr block_entry = Get(descriptor)) {
+        return block_entry;
+    }
+
+    if (CodePtr block_entry = EmitFromCodeCache(descriptor)) {
         return block_entry;
     }
 
@@ -127,8 +133,40 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
     ProtectCodeMemory();
 
     RegisterNewBasicBlock(block, block_info);
+    StoreInCodeCache(block, block_info);
 
     return block_info;
+}
+
+CodePtr AddressSpace::EmitStoredBlock(IR::LocationDescriptor descriptor, std::span<const std::byte> stored_code, EmittedBlockInfo block_info) {
+    if (GetRemainingSize() < 1024 * 1024) {
+        ClearCache();
+    }
+
+    UnprotectCodeMemory();
+
+    const CodePtr entry_point = code.xptr<CodePtr>();
+    std::memcpy(entry_point, stored_code.data(), stored_code.size());
+    code.set_offset(code.offset() + static_cast<std::ptrdiff_t>(stored_code.size()));
+
+    block_info.entry_point = entry_point;
+    block_info.size = stored_code.size();
+    for (const AbsoluteRelocation& relocation : block_info.absolute_relocations) {
+        u32* const instructions = reinterpret_cast<u32*>(entry_point + relocation.code_offset);
+        WriteAbsolutePointer(instructions, static_cast<int>(instructions[0] & 0x1F), relocation.pointer);
+    }
+
+    ASSERT(block_entries.insert({descriptor, entry_point}).second);
+    ASSERT(reverse_block_entries.insert({entry_point, descriptor}).second);
+    ASSERT(block_infos.insert({entry_point, block_info}).second);
+
+    Link(block_info);
+    RelinkForDescriptor(descriptor, entry_point);
+
+    mem.invalidate(reinterpret_cast<u32*>(entry_point), block_info.size);
+    ProtectCodeMemory();
+
+    return entry_point;
 }
 
 void AddressSpace::Link(EmittedBlockInfo& block_info) {

@@ -48,4 +48,8 @@ struct EmitContext {
     }
 };
 
+/// Loads a host pointer into a register with a sequence of fixed length, and notes where, so
+/// that the pointer can be replaced when the block is used in another place or run.
+void EmitAbsolutePointer(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg reg, u64 pointer);
+
 }  // namespace Dynarmic::Backend::Arm64

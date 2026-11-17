@@ -7,6 +7,7 @@
 
 #include <map>
 #include <optional>
+#include <span>
 
 #include <mcl/stdint.hpp>
 #include <oaknut/code_block.hpp>
@@ -48,6 +49,17 @@ public:
 protected:
     virtual EmitConfig GetEmitConfig() = 0;
     virtual void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) = 0;
+
+    /// Called before a block is translated: emits code kept from an earlier translation of it
+    /// instead, if there is some that still applies. Returns its entry point, or nullptr.
+    virtual CodePtr EmitFromCodeCache(IR::LocationDescriptor) { return nullptr; }
+
+    /// Called with each block that was translated, for keeping its code.
+    virtual void StoreInCodeCache(const IR::Block&, const EmittedBlockInfo&) {}
+
+    /// Places code that was emitted earlier, described by block_info but for its entry point,
+    /// at the current position, links it and makes it the code of the location.
+    CodePtr EmitStoredBlock(IR::LocationDescriptor descriptor, std::span<const std::byte> stored_code, EmittedBlockInfo block_info);
 
     void ProtectCodeMemory() {
 #if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)

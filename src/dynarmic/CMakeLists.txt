@@ -176,6 +176,7 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
         interface/A32/a32.h
         interface/A32/arch_version.h
         interface/A32/config.h
+        interface/code_cache.h
         interface/A32/coprocessor.h
         interface/A32/coprocessor_util.h
         interface/A32/disassembler.h
