@@ -20,6 +20,14 @@ IR::Block Translate(LocationDescriptor descriptor, TranslateCallbacks* tcb, cons
 bool TranslateSingleArmInstruction(IR::Block& block, LocationDescriptor descriptor, u32 instruction);
 bool TranslateSingleThumbInstruction(IR::Block& block, LocationDescriptor descriptor, u32 instruction);
 
+void PrepareArmTranslator();
+void PrepareThumbTranslator();
+
+void PrepareTranslator() {
+    PrepareArmTranslator();
+    PrepareThumbTranslator();
+}
+
 bool TranslateSingleInstruction(IR::Block& block, LocationDescriptor descriptor, u32 instruction) {
     return (descriptor.TFlag() ? TranslateSingleThumbInstruction : TranslateSingleArmInstruction)(block, descriptor, instruction);
 }

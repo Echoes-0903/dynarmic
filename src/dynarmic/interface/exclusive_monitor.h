@@ -24,7 +24,12 @@ public:
     /// @param processor_count Maximum number of processors using this global
     ///                        exclusive monitor. Each processor must have a
     ///                        unique id.
-    explicit ExclusiveMonitor(size_t processor_count);
+    /// @param single_host_thread All processors run on one host thread, one after
+    ///                           the other. The monitor then has nothing to guard
+    ///                           itself against and takes no lock in its own
+    ///                           functions, which an emulated program that spins on
+    ///                           a lock would otherwise spend most of its time in.
+    explicit ExclusiveMonitor(size_t processor_count, bool single_host_thread = false);
 
     size_t GetProcessorCount() const;
 
@@ -81,6 +86,7 @@ private:
     static constexpr VAddr RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFFFull;
     static constexpr VAddr INVALID_EXCLUSIVE_ADDRESS = 0xDEAD'DEAD'DEAD'DEADull;
     SpinLock lock;
+    bool single_host_thread;
     std::vector<VAddr> exclusive_addresses;
     std::vector<Vector> exclusive_values;
 };

@@ -19,6 +19,13 @@
 
 namespace Dynarmic::A32 {
 
+void PrepareArmTranslator() {
+    // Each of these builds its table when it is first called
+    (void)DecodeVFP<TranslatorVisitor>(0);
+    (void)DecodeASIMD<TranslatorVisitor>(0);
+    (void)DecodeArm<TranslatorVisitor>(0);
+}
+
 IR::Block TranslateArm(LocationDescriptor descriptor, TranslateCallbacks* tcb, const TranslationOptions& options) {
     const bool single_step = descriptor.SingleStepping();
 

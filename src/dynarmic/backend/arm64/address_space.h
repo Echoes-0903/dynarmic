@@ -8,6 +8,8 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <tuple>
+#include <vector>
 
 #include <mcl/stdint.hpp>
 #include <oaknut/code_block.hpp>
@@ -45,6 +47,9 @@ public:
     void ClearCache();
 
     void DumpDisassembly() const;
+
+    /// Entry point, size of the host code and location of every block
+    std::vector<std::tuple<CodePtr, size_t, IR::LocationDescriptor>> GetBlockLocations() const;
 
 protected:
     virtual EmitConfig GetEmitConfig() = 0;
@@ -91,6 +96,27 @@ protected:
     std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
     tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
     tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
+
+    /// Blocks the dispatcher was last asked for, by where they begin: one slot for each value
+    /// of the low bits of the address. The dispatcher's code looks here first and only
+    /// calls out for the block if the slot holds another one. Guest returns and indirect
+    /// branches come through the dispatcher, thousands of times for each frame of a game.
+    struct FastDispatchEntry {
+        u64 location_descriptor;
+        CodePtr code_ptr;
+    };
+    static constexpr size_t FastDispatchBits = 13;
+    /// A value no block has
+    static constexpr u64 FastDispatchEmpty = ~u64{0};
+    std::vector<FastDispatchEntry> fast_dispatch_table;
+
+    static constexpr size_t FastDispatchSlot(u64 location_descriptor) {
+        // Bit 0 of an address is never set, bit 1 only in Thumb code
+        return static_cast<size_t>(location_descriptor >> 1) & ((size_t{1} << FastDispatchBits) - 1);
+    }
+    /// Every slot empty: to be called whenever a block stops being the code of its location
+    void ClearFastDispatchTable();
+    void NoteForFastDispatch(IR::LocationDescriptor descriptor, CodePtr entry_point);
 
     ExceptionHandler exception_handler;
     FastmemManager fastmem_manager;

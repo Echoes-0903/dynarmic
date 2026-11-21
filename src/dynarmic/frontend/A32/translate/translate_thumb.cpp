@@ -100,6 +100,12 @@ bool MaybeVFPOrASIMDInstruction(u32 thumb_instruction) {
 
 }  // namespace
 
+void PrepareThumbTranslator() {
+    // Each of these builds its table when it is first called
+    (void)DecodeThumb16<TranslatorVisitor>(0);
+    (void)DecodeThumb32<TranslatorVisitor>(0);
+}
+
 IR::Block TranslateThumb(LocationDescriptor descriptor, TranslateCallbacks* tcb, const TranslationOptions& options) {
     const bool single_step = descriptor.SingleStepping();
 

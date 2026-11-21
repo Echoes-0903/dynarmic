@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <mutex>
+#include <thread>
 
 #include <boost/icl/interval_set.hpp>
 #include <mcl/assert.hpp>
@@ -15,6 +16,7 @@
 #include "dynarmic/backend/arm64/a32_core.h"
 #include "dynarmic/backend/arm64/a32_jitstate.h"
 #include "dynarmic/common/atomic.h"
+#include "dynarmic/frontend/A32/translate/a32_translate.h"
 #include "dynarmic/interface/A32/a32.h"
 
 namespace Dynarmic::A32 {
@@ -126,6 +128,14 @@ struct Jit::Impl final {
         ASSERT_FALSE("Unimplemented");
     }
 
+    std::vector<Jit::BlockLocation> GetBlockLocations() const {
+        std::vector<Jit::BlockLocation> result;
+        for (const auto& [entry_point, size, descriptor] : current_address_space.GetBlockLocations()) {
+            result.push_back(Jit::BlockLocation{reinterpret_cast<std::uintptr_t>(entry_point), size, descriptor.Value()});
+        }
+        return result;
+    }
+
 private:
     void PerformRequestedCacheInvalidation(HaltReason hr) {
         if (Has(hr, HaltReason::CacheInvalidation)) {
@@ -163,8 +173,22 @@ private:
     bool invalidate_entire_cache = false;
 };
 
+namespace {
+
+// With code kept from an earlier session (see CodeCache) nothing may be translated for minutes,
+// and the first block that is would then wait for the translator's decode tables to be built.
+// They are built on a thread of their own when the first JIT is made instead.
+void PrepareTranslatorOnce() {
+    static std::once_flag flag;
+    std::call_once(flag, [] { std::thread{[] { PrepareTranslator(); }}.detach(); });
+}
+
+}  // namespace
+
 Jit::Jit(UserConfig conf)
-        : impl(std::make_unique<Impl>(this, conf)) {}
+        : impl(std::make_unique<Impl>(this, conf)) {
+    PrepareTranslatorOnce();
+}
 
 Jit::~Jit() = default;
 
@@ -234,6 +258,10 @@ void Jit::ClearExclusiveState() {
 
 void Jit::DumpDisassembly() const {
     impl->DumpDisassembly();
+}
+
+std::vector<Jit::BlockLocation> Jit::GetBlockLocations() const {
+    return impl->GetBlockLocations();
 }
 
 }  // namespace Dynarmic::A32

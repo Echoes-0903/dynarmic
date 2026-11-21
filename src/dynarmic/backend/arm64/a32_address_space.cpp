@@ -322,6 +322,26 @@ void A32AddressSpace::EmitPrelude() {
             code.B(LE, return_from_run_code);
         }
 
+        oaknut::Label l_table, l_not_in_table;
+        const bool fast_dispatch = conf.HasOptimization(OptimizationFlag::FastDispatch);
+
+        if (fast_dispatch) {
+            // The block for where the guest is now, if it is the one this was last asked for
+            // with these low bits of the address: found without leaving generated code. The
+            // program counter and the upper half of the location are next to each other.
+            static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
+            static_assert(sizeof(FastDispatchEntry) == 16 && offsetof(FastDispatchEntry, code_ptr) == 8);
+            code.LDUR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+            code.LDR(Xscratch0, l_table);
+            code.UBFX(X1, X0, 1, FastDispatchBits);
+            code.ADD(Xscratch0, Xscratch0, X1, LSL, 4);
+            code.LDP(X2, X3, Xscratch0, 0);
+            code.CMP(X2, X0);
+            code.B(NE, l_not_in_table);
+            code.BR(X3);
+            code.l(l_not_in_table);
+        }
+
         code.LDR(X0, l_this);
         code.MOV(X1, Xstate);
         code.LDR(Xscratch0, l_addr);
@@ -329,7 +349,11 @@ void A32AddressSpace::EmitPrelude() {
         code.BR(X0);
 
         const auto fn = [](A32AddressSpace& self, A32JitState& context) -> CodePtr {
-            return self.GetOrEmit(context.GetLocationDescriptor());
+            const IR::LocationDescriptor descriptor = context.GetLocationDescriptor();
+            const CodePtr entry_point = self.GetOrEmit(descriptor);
+            // Making room for a new block may have emptied the table: this goes in after
+            self.NoteForFastDispatch(descriptor, entry_point);
+            return entry_point;
         };
 
         code.align(8);
@@ -337,6 +361,10 @@ void A32AddressSpace::EmitPrelude() {
         code.dx(mcl::bit_cast<u64>(this));
         code.l(l_addr);
         code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
+        if (fast_dispatch) {
+            code.l(l_table);
+            code.dx(mcl::bit_cast<u64>(fast_dispatch_table.data()));
+        }
     }
 
     prelude_info.return_from_run_code = code.xptr<void*>();
@@ -425,7 +453,9 @@ namespace {
 // A stored block: this header, then the guest code it was translated from (num_guest_words
 // 32-bit words), the relocations (offset and target), the block relocations (for each of
 // num_block_targets locations: the location, a count, and that many pairs of offset and type),
-// the absolute relocations (offset and identifier of the pointer) and the host code.
+// the absolute relocations (offset and identifier of the pointer), the fastmem patches (offset
+// of the access, number of its instruction in the block's IR, offset of its fallback code and
+// whether a fault has the block made anew) and the host code.
 struct StoredBlockHeader {
     u32 magic;
     u32 start_pc;
@@ -435,10 +465,12 @@ struct StoredBlockHeader {
     u32 num_block_targets;
     u32 num_absolute_relocations;
     u32 code_size;
+    u32 num_fastmem_patches;
+    u32 reserved;
 };
 
 // Changes with what a stored block looks like and with what the code of a block relies on
-constexpr u32 STORED_BLOCK_MAGIC = 0x31424A44;  // "DJB1"
+constexpr u32 STORED_BLOCK_MAGIC = 0x32424A44;  // "DJB2"
 
 class BlockWriter {
 public:
@@ -503,7 +535,7 @@ bool A32AddressSpace::ReadGuestCode(u32 start_pc, u32 end_pc, std::vector<u32>& 
 }
 
 void A32AddressSpace::StoreInCodeCache(const IR::Block& block, const EmittedBlockInfo& block_info) {
-    if (!conf.code_cache || block_info.position_dependent || !block_info.fastmem_patch_info.empty()) {
+    if (!conf.code_cache || block_info.position_dependent) {
         return;
     }
 
@@ -533,6 +565,8 @@ void A32AddressSpace::StoreInCodeCache(const IR::Block& block, const EmittedBloc
         .num_block_targets = static_cast<u32>(block_info.block_relocations.size()),
         .num_absolute_relocations = static_cast<u32>(absolute_relocations.size()),
         .code_size = static_cast<u32>(block_info.size),
+        .num_fastmem_patches = static_cast<u32>(block_info.fastmem_patch_info.size()),
+        .reserved = 0,
     });
     writer.WriteBytes(guest_words.data(), guest_words.size() * sizeof(u32));
     for (const Relocation& relocation : block_info.relocations) {
@@ -550,6 +584,14 @@ void A32AddressSpace::StoreInCodeCache(const IR::Block& block, const EmittedBloc
     for (const auto& [offset, id] : absolute_relocations) {
         writer.Write(offset);
         writer.Write(id);
+    }
+    // An access through the host's MMU: where it is, which instruction of the block it belongs to
+    // (a fault there marks that instruction), and where its fallback code starts
+    for (const auto& [offset, patch] : block_info.fastmem_patch_info) {
+        writer.Write(static_cast<s32>(offset));
+        writer.Write(static_cast<u32>(std::get<1>(patch.marker)));
+        writer.Write(static_cast<s32>(patch.fc.call_pc - mcl::bit_cast<u64>(block_info.entry_point)));
+        writer.Write(static_cast<u32>(patch.recompile ? 1 : 0));
     }
     writer.WriteBytes(block_info.entry_point, block_info.size);
 
@@ -607,6 +649,19 @@ CodePtr A32AddressSpace::EmitFromCodeCache(IR::LocationDescriptor descriptor) {
             const std::optional<u64> pointer = valid ? conf.code_cache->IdToPointer(id) : std::nullopt;
             valid = valid && pointer.has_value();
             block_info.absolute_relocations.emplace_back(AbsoluteRelocation{offset, pointer.value_or(0)});
+        }
+        for (u32 i = 0; i < header.num_fastmem_patches && valid; i++) {
+            s32 offset;
+            u32 inst;
+            s32 fallback;
+            u32 recompile;
+            valid = reader.Read(offset) && reader.Read(inst) && reader.Read(fallback) && reader.Read(recompile) && offset >= 0 && static_cast<u32>(offset) + 4 <= header.code_size && fallback >= 0 && static_cast<u32>(fallback) + 4 <= header.code_size;
+            // Of use only with host MMU access set up now as it was then, and not if one of the
+            // accesses has faulted since: the block is then made anew without it
+            const DoNotFastmemMarker marker{descriptor, inst};
+            valid = valid && conf.fastmem_pointer.has_value() && fastmem_manager.SupportsFastmem() && fastmem_manager.ShouldFastmem(marker);
+            // The fallback's address is filled in where the code is placed, see EmitStoredBlock
+            block_info.fastmem_patch_info.emplace(offset, FastmemPatchInfo{marker, FakeCall{static_cast<u64>(fallback)}, recompile != 0});
         }
         const auto stored_code = reader.ReadBytes(header.code_size);
         if (!valid || stored_code.empty() || header.code_size % 4 != 0) {

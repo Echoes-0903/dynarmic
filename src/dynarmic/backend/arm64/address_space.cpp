@@ -29,6 +29,9 @@ AddressSpace::AddressSpace(size_t code_cache_size)
         , fastmem_manager(exception_handler) {
     ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
 
+    fast_dispatch_table.resize(size_t{1} << FastDispatchBits);
+    ClearFastDispatchTable();
+
     exception_handler.Register(mem, code_cache_size);
     exception_handler.SetFastmemCallback([this](u64 host_pc) {
         return FastmemCallback(host_pc);
@@ -92,10 +95,25 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
         block_entries.erase(iter);
     }
 
+    ClearFastDispatchTable();
+
     ProtectCodeMemory();
 }
 
+void AddressSpace::ClearFastDispatchTable() {
+    for (FastDispatchEntry& entry : fast_dispatch_table) {
+        entry = FastDispatchEntry{FastDispatchEmpty, nullptr};
+    }
+}
+
+void AddressSpace::NoteForFastDispatch(IR::LocationDescriptor descriptor, CodePtr entry_point) {
+    if (descriptor.Value() != FastDispatchEmpty) {
+        fast_dispatch_table[FastDispatchSlot(descriptor.Value())] = FastDispatchEntry{descriptor.Value(), entry_point};
+    }
+}
+
 void AddressSpace::ClearCache() {
+    ClearFastDispatchTable();
     block_entries.clear();
     reverse_block_entries.clear();
     block_infos.clear();
@@ -107,6 +125,16 @@ void AddressSpace::DumpDisassembly() const {
     for (u32* ptr = mem.ptr(); ptr < code.xptr<u32*>(); ptr++) {
         std::printf("%s", Common::DisassembleAArch64(*ptr, mcl::bit_cast<u64>(ptr)).c_str());
     }
+}
+
+std::vector<std::tuple<CodePtr, size_t, IR::LocationDescriptor>> AddressSpace::GetBlockLocations() const {
+    std::vector<std::tuple<CodePtr, size_t, IR::LocationDescriptor>> result;
+    result.reserve(reverse_block_entries.size());
+    for (const auto& [entry_point, descriptor] : reverse_block_entries) {
+        const auto info = block_infos.find(entry_point);
+        result.emplace_back(entry_point, info != block_infos.end() ? info->second.size : 0, descriptor);
+    }
+    return result;
 }
 
 size_t AddressSpace::GetRemainingSize() {
@@ -151,6 +179,10 @@ CodePtr AddressSpace::EmitStoredBlock(IR::LocationDescriptor descriptor, std::sp
 
     block_info.entry_point = entry_point;
     block_info.size = stored_code.size();
+    // The fallback code of an access through the host's MMU is known by its offset so far
+    for (auto patch = block_info.fastmem_patch_info.begin(); patch != block_info.fastmem_patch_info.end(); ++patch) {
+        patch.value().fc.call_pc += mcl::bit_cast<u64>(entry_point);
+    }
     for (const AbsoluteRelocation& relocation : block_info.absolute_relocations) {
         u32* const instructions = reinterpret_cast<u32*>(entry_point + relocation.code_offset);
         WriteAbsolutePointer(instructions, static_cast<int>(instructions[0] & 0x1F), relocation.pointer);

@@ -92,6 +92,17 @@ public:
     /// Debugging: Dump a disassembly all compiled code to the console.
     void DumpDisassembly() const;
 
+    /// For profilers: the host code of a translated block, and where the block is in the guest.
+    struct BlockLocation {
+        std::uintptr_t host_address;
+        std::size_t host_size;
+        std::uint64_t location;  ///< The block's location descriptor, the guest PC in its low 32 bits
+    };
+
+    /// The blocks translated so far. Empty on hosts where this is not implemented.
+    /// Not to be called while the JIT is executing.
+    std::vector<BlockLocation> GetBlockLocations() const;
+
     /**
      * Disassemble the instructions following the current pc and return
      * the resulting instructions as a vector of their string representations.

@@ -49,4 +49,12 @@ IR::Block Translate(LocationDescriptor descriptor, TranslateCallbacks* tcb, cons
  */
 bool TranslateSingleInstruction(IR::Block& block, LocationDescriptor descriptor, u32 instruction);
 
+/**
+ * Builds the tables the translator decodes instructions with. It otherwise builds each on its
+ * first use, which for the ARM table takes around a tenth of a second on a phone: in the middle
+ * of whatever runs when the first block is translated. Safe to call from any thread, any number
+ * of times.
+ */
+void PrepareTranslator();
+
 }  // namespace Dynarmic::A32

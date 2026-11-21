@@ -340,4 +340,8 @@ void Jit::DumpDisassembly() const {
     impl->DumpDisassembly();
 }
 
+std::vector<Jit::BlockLocation> Jit::GetBlockLocations() const {
+    return {};
+}
+
 }  // namespace Dynarmic::A32
