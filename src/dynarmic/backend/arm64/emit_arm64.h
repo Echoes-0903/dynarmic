@@ -213,8 +213,8 @@ struct EmitConfig {
     size_t state_ext_regs_offset = 0;
 };
 
-/// (The block is not taken over: who has it made goes on to ask it where its code came from,
-/// which for a block of several stretches is a list that a block moved away no longer holds)
+/// (The block is not taken over: who has it made goes on to ask it where its code came from
+/// and which words of guest memory it holds as constants)
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager);
 
 /// Writes the four instructions that load a host pointer into a register, see AbsoluteRelocation.

@@ -295,16 +295,6 @@ struct UserConfig {
     /// A32::TranslationOptions) instead of ending that block.
     bool conditional_instructions_in_blocks = false;
 
-    /// With guest_flags_in_host_flags. A conditional branch ahead leaves its block only where
-    /// it is taken, and the block goes on behind it where it is not (see
-    /// A32::TranslationOptions), instead of ending the block either way.
-    bool side_exits = false;
-
-    /// With pin_guest_registers. A block goes on behind a jump whose target is known (a branch
-    /// ahead that is always taken, a call, a return to a call made within the block) instead
-    /// of ending with it, see A32::TranslationOptions.
-    bool follow_jumps = false;
-
     /// Loads of a word from an address known at translation, in memory that
     /// UserCallbacks::IsReadOnlyMemory says nothing writes, become the word itself (see
     /// Optimization::A32ConstantMemoryReads). The embedder must tell the recompiler of every

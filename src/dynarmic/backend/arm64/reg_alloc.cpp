@@ -357,8 +357,6 @@ bool ShowsGuestRegisters(IR::Opcode op) {
     // both ways to the end of a skipped instruction
     case IR::Opcode::A32CondBegin:
     case IR::Opcode::A32CondEnd:
-    // And where the block may be left
-    case IR::Opcode::A32CondExit:
         return true;
     default:
         return false;

@@ -33,7 +33,6 @@ A32OPC(BXWritePC,                                           Void,           U32 
 A32OPC(UpdateUpperLocationDescriptor,                       Void,                                                                           )
 A32OPC(CondBegin,                                           Void,           Cond                                                            )
 A32OPC(CondEnd,                                             Void,                                                                           )
-A32OPC(CondExit,                                            Void,           Cond,           U64,            U64                             )
 A32OPC(CallSupervisor,                                      Void,           U32                                                             )
 A32OPC(ExceptionRaised,                                     Void,           U32,            U64                                             )
 A32OPC(DataSynchronizationBarrier,                          Void,                                                                           )

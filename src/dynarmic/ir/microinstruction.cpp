@@ -159,7 +159,6 @@ bool Inst::ReadsFromCPSR() const {
     case Opcode::A32UpdateUpperLocationDescriptor:
     case Opcode::A32CondBegin:
     case Opcode::A32CondEnd:
-    case Opcode::A32CondExit:
     case Opcode::A64GetCFlag:
     case Opcode::A64GetNZCVRaw:
     case Opcode::ConditionalSelect32:
@@ -212,7 +211,6 @@ bool Inst::ReadsFromCoreRegister() const {
     case Opcode::A32GetVector:
     case Opcode::A32CondBegin:
     case Opcode::A32CondEnd:
-    case Opcode::A32CondExit:
     case Opcode::A64GetW:
     case Opcode::A64GetX:
     case Opcode::A64GetS:
@@ -560,7 +558,6 @@ bool Inst::IsSetCheckBitOperation() const {
 
 bool Inst::MayHaveSideEffects() const {
     return op == Opcode::PushRSB
-        || op == Opcode::A32CondExit
         || op == Opcode::CallHostFunction
         || op == Opcode::A64DataCacheOperationRaised
         || op == Opcode::A64InstructionCacheOperationRaised

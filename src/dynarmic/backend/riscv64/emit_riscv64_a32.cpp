@@ -364,11 +364,6 @@ void EmitIR<IR::Opcode::A32CondEnd>(biscuit::Assembler&, EmitContext&, IR::Inst*
 }
 
 template<>
-void EmitIR<IR::Opcode::A32CondExit>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
-    UNIMPLEMENTED();
-}
-
-template<>
 void EmitIR<IR::Opcode::A32HostAddress>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
     UNIMPLEMENTED();
 }

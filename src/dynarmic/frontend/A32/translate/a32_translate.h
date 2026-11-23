@@ -39,17 +39,6 @@ struct TranslationOptions {
     /// code is skipped where the condition does not hold (IREmitter::CondBegin). Without it
     /// the block ends before the instruction, which then begins a block of its own.
     bool conditional_instructions_in_blocks = false;
-
-    /// A conditional branch ahead does not end the block: where it is taken the block is left
-    /// through a way out of its own (IREmitter::CondExit), where it is not the block goes on
-    /// with what follows the branch.
-    bool side_exits = false;
-
-    /// A jump whose target is known does not end the block where the block can go on there:
-    /// a branch ahead that is always taken, a call, and the return of a routine that was
-    /// called from within the block and has left the link register alone. The block is then
-    /// made of several stretches of guest code (IR::Block::Stretches).
-    bool follow_jumps = false;
 };
 
 /**

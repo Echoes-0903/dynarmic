@@ -260,7 +260,7 @@ void ForwardComparisonFlags(IR::Block& block) {
 }  // namespace
 
 IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.fold_conditional_branches, KeepsConditionalInstructionsInBlocks(), KeepsSideExits(), FollowsJumps()});
+    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.fold_conditional_branches, KeepsConditionalInstructionsInBlocks()});
 
     Optimization::PolyfillPass(ir_block, {});
     Optimization::NamingPass(ir_block);
@@ -631,18 +631,6 @@ bool A32AddressSpace::KeepsConditionalInstructionsInBlocks() const {
     return conf.conditional_instructions_in_blocks && conf.pin_guest_registers && conf.guest_flags_in_host_flags;
 }
 
-bool A32AddressSpace::FollowsJumps() const {
-    // (Where the time is looked at on every way out of a block, as without the guest's
-    // registers in the host's, nothing rests on which way a jump goes: kept to the one case
-    // all the same, so that the code as it was stays as it was)
-    return conf.follow_jumps && conf.pin_guest_registers;
-}
-
-bool A32AddressSpace::KeepsSideExits() const {
-    // The way out tests the host's flags and leaves with the guest's registers where they are
-    return conf.side_exits && conf.pin_guest_registers && conf.guest_flags_in_host_flags;
-}
-
 bool A32AddressSpace::LooksUpBlocksInPlace() const {
     // The time is looked at the way pinned registers have it counted, and the table is the
     // dispatcher's
@@ -726,18 +714,14 @@ struct StoredBlockHeader {
     u32 code_size;
     u32 num_fastmem_patches;
     u32 reserved;
-    /// The stretches of guest code it was translated from, where there are several: that many
-    /// pairs of first address and end follow the header, and the guest code is that of all of
-    /// them, one after the other. Zero for a block of one stretch (start_pc to end_pc).
-    u32 num_stretches;
     /// The words of guest memory the code holds as constants (IR::Block::ConstantWords): that
-    /// many addresses follow the stretches, and the words themselves follow the guest code
-    /// (and are counted in num_guest_words). Checked against memory like the code.
+    /// many addresses follow the header, and the words themselves follow the guest code (and
+    /// are counted in num_guest_words). Checked against memory like the code.
     u32 num_constant_words;
 };
 
 // Changes with what a stored block looks like and with what the code of a block relies on
-constexpr u32 STORED_BLOCK_MAGIC = 0x35424A44;  // "DJB5"
+constexpr u32 STORED_BLOCK_MAGIC = 0x36424A44;  // "DJB6"
 /// More of them in one block than this and the block is not stored
 constexpr u32 MOST_STORED_CONSTANT_WORDS = 64;
 
@@ -771,12 +755,6 @@ u32 StoredBlockKind(const A32::UserConfig& conf) {
     }
     if (conf.conditional_instructions_in_blocks && conf.pin_guest_registers && conf.guest_flags_in_host_flags) {
         kind |= 256;
-    }
-    if (conf.side_exits && conf.pin_guest_registers && conf.guest_flags_in_host_flags) {
-        kind |= 512;
-    }
-    if (conf.follow_jumps && conf.pin_guest_registers) {
-        kind |= 1024;
     }
     // (A block made with constants in place of loads is as right without the setting, and one
     // made without is as right with it: but only blocks of the setting in force show what the
@@ -859,25 +837,9 @@ void A32AddressSpace::StoreInCodeCache(const IR::Block& block, const EmittedBloc
 
     const A32::LocationDescriptor descriptor{block.Location()};
     const A32::LocationDescriptor end_location{block.EndLocation()};
-    std::vector<std::pair<u32, u32>> stretches;
-    for (const auto& stretch : block.Stretches()) {
-        if (stretch.second > stretch.first) {
-            stretches.push_back(stretch);
-        }
-    }
     std::vector<u32> guest_words;
-    if (stretches.empty()) {
-        if (!ReadGuestCode(descriptor.PC(), end_location.PC(), guest_words)) {
-            return;
-        }
-    } else {
-        std::vector<u32> part;
-        for (const auto& [first, end] : stretches) {
-            if (!ReadGuestCode(first, end, part)) {
-                return;
-            }
-            guest_words.insert(guest_words.end(), part.begin(), part.end());
-        }
+    if (!ReadGuestCode(descriptor.PC(), end_location.PC(), guest_words)) {
+        return;
     }
     // And the words it holds as constants, as they are now (they were read a moment ago)
     const std::vector<u32>& constant_words = block.ConstantWords();
@@ -913,13 +875,8 @@ void A32AddressSpace::StoreInCodeCache(const IR::Block& block, const EmittedBloc
         .code_size = static_cast<u32>(block_info.size),
         .num_fastmem_patches = static_cast<u32>(block_info.fastmem_patch_info.size()),
         .reserved = StoredBlockKind(conf),
-        .num_stretches = static_cast<u32>(stretches.size()),
         .num_constant_words = static_cast<u32>(constant_words.size()),
     });
-    for (const auto& [first, end] : stretches) {
-        writer.Write(first);
-        writer.Write(end);
-    }
     for (const u32 address : constant_words) {
         writer.Write(address);
     }
@@ -971,17 +928,6 @@ CodePtr A32AddressSpace::EmitFromCodeCache(IR::LocationDescriptor descriptor) {
             continue;
         }
 
-        std::vector<std::pair<u32, u32>> stretches;
-        bool stretches_read = header.num_stretches <= 16;
-        for (u32 i = 0; i < header.num_stretches && stretches_read; i++) {
-            u32 first;
-            u32 end;
-            stretches_read = reader.Read(first) && reader.Read(end) && end > first;
-            stretches.emplace_back(first, end);
-        }
-        if (!stretches_read) {
-            continue;
-        }
         std::vector<u32> constant_words;
         bool constants_read = header.num_constant_words <= MOST_STORED_CONSTANT_WORDS;
         for (u32 i = 0; i < header.num_constant_words && constants_read; i++) {
@@ -998,21 +944,8 @@ CodePtr A32AddressSpace::EmitFromCodeCache(IR::LocationDescriptor descriptor) {
         if (stored_words.empty()) {
             continue;
         }
-        if (stretches.empty()) {
-            if (!ReadGuestCode(header.start_pc, header.end_pc, guest_words)) {
-                continue;
-            }
-        } else {
-            std::vector<u32> part;
-            bool readable = true;
-            guest_words.clear();
-            for (const auto& [first, end] : stretches) {
-                readable = readable && ReadGuestCode(first, end, part);
-                guest_words.insert(guest_words.end(), part.begin(), part.end());
-            }
-            if (!readable) {
-                continue;
-            }
+        if (!ReadGuestCode(header.start_pc, header.end_pc, guest_words)) {
+            continue;
         }
         // (And the words it holds as constants)
         bool constants_readable = true;
@@ -1078,13 +1011,7 @@ CodePtr A32AddressSpace::EmitFromCodeCache(IR::LocationDescriptor descriptor) {
         }
 
         const CodePtr entry_point = EmitStoredBlock(descriptor, stored_code, std::move(block_info));
-        if (stretches.empty()) {
-            block_ranges.Add(header.start_pc, header.end_pc - 1, descriptor);
-        } else {
-            for (const auto& [first, end] : stretches) {
-                block_ranges.Add(first, end - 1, descriptor);
-            }
-        }
+        block_ranges.Add(header.start_pc, header.end_pc - 1, descriptor);
         for (const u32 address : constant_words) {
             block_ranges.Add(address, address + 3, descriptor);
         }
@@ -1098,14 +1025,6 @@ void A32AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const Emitte
     // its code
     for (const u32 address : block.ConstantWords()) {
         block_ranges.Add(address, address + 3, descriptor);
-    }
-    if (!block.Stretches().empty()) {
-        for (const auto& [first, end] : block.Stretches()) {
-            if (end > first) {
-                block_ranges.Add(first, end - 1, descriptor);
-            }
-        }
-        return;
     }
     const A32::LocationDescriptor end_location{block.EndLocation()};
     // (A block that runs over the top of the address space, its end below its start, was an

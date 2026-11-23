@@ -36,8 +36,6 @@ protected:
     EmitConfig GetEmitConfig() override;
     bool LooksUpBlocksInPlace() const;
     bool KeepsConditionalInstructionsInBlocks() const;
-    bool KeepsSideExits() const;
-    bool FollowsJumps() const;
     bool SharesHostAddresses() const;
     void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
     CodePtr EmitFromCodeCache(IR::LocationDescriptor descriptor) override;

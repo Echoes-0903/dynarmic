@@ -55,10 +55,6 @@ public:
     /// guest that neither leaves the block nor calls out. See TranslationOptions.
     void CondBegin(IR::Cond cond);
     void CondEnd();
-    /// Where the condition holds, the block is left here for `target`, with `cycles` counted
-    /// for what ran of it; where it does not, the block goes on. Everything the guest's state
-    /// holds is as the instructions before left it. See TranslationOptions::side_exits.
-    void CondExit(IR::Cond cond, const LocationDescriptor& target, u64 cycles);
 
     void CallSupervisor(const IR::U32& value);
     void ExceptionRaised(Exception exception);

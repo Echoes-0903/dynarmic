@@ -63,21 +63,13 @@ static void EmitSetUpperLocationDescriptor(oaknut::CodeGenerator& code, EmitCont
     }
 }
 
-/// Whether a jump to `target` goes to an address at or after the end of all the block is made
-/// of: a run of such jumps comes to an end by itself (see the terminal below). A block that
-/// runs over the top of the address space has no such thing (its end is below its start).
+/// Whether a jump to `target` goes to an address at or after the end of the block: a run of
+/// such jumps comes to an end by itself (see the terminal below). A block that runs over the
+/// top of the address space has no such thing (its end is below its start).
 static bool IsAheadOfBlock(const IR::Block& block, u32 target) {
-    if (block.Stretches().empty()) {
-        const u32 block_start = A32::LocationDescriptor{block.Location()}.PC();
-        const u32 block_end = A32::LocationDescriptor{block.EndLocation()}.PC();
-        return block_end > block_start && target >= block_end;
-    }
-    for (const auto& [first, end] : block.Stretches()) {
-        if (end < first || target < end) {
-            return false;
-        }
-    }
-    return true;
+    const u32 block_start = A32::LocationDescriptor{block.Location()}.PC();
+    const u32 block_end = A32::LocationDescriptor{block.EndLocation()}.PC();
+    return block_end > block_start && target >= block_end;
 }
 
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
@@ -975,53 +967,6 @@ void EmitIR<IR::Opcode::A32CondEnd>(oaknut::CodeGenerator& code, EmitContext& ct
 
     code.l(*ctx.skipped_region_ends.back());
     ctx.skipped_region_ends.pop_back();
-}
-
-template<>
-void EmitIR<IR::Opcode::A32CondExit>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
-    ASSERT(ctx.conf.guest_flags_in_host);
-    const IR::Cond cond = inst->GetArg(0).GetCond();
-    const IR::LocationDescriptor target{inst->GetArg(1).GetU64()};
-    const u64 cycles = inst->GetArg(2).GetU64();
-
-    // The way out finds the guest's state as the end of a block leaves it: the registers are
-    // in theirs at any time, the flags have to be in the host's (the test needs them there in
-    // any case), the floating point status has to be settled.
-    ctx.fpsr.SettleBeforeJoin();
-    ctx.reg_alloc.GuestFlagsToHost();
-
-    // The state's word of the location is the one the block began with, unless something
-    // before this has written it
-    bool location_written = false;
-    for (const auto& other : ctx.block) {
-        if (&other == inst) {
-            break;
-        }
-        const IR::Opcode op = other.GetOpcode();
-        location_written |= op == IR::Opcode::A32UpdateUpperLocationDescriptor || op == IR::Opcode::A32BXWritePC || op == IR::Opcode::A32SetFpscr || op == IR::Opcode::A32SetCpsr;
-    }
-
-    SharedLabel leave = GenSharedLabel();
-    code.B(static_cast<oaknut::Cond>(cond), *leave);
-
-    ctx.deferred_emits.emplace_back([&code, &ctx, leave, target, cycles, location_written] {
-        code.l(*leave);
-        if (ctx.conf.enable_cycle_counting && cycles != 0) {
-            if (oaknut::AddSubImm::is_valid(cycles)) {
-                code.SUB(Xticks, Xticks, cycles);
-            } else {
-                code.MOV(Xscratch1, cycles);
-                code.SUB(Xticks, Xticks, Xscratch1);
-            }
-        }
-        if (location_written) {
-            const u32 mask = ~u32(ctx.conf.always_little_endian ? 0x2 : 0);
-            const u32 upper = static_cast<u32>(A32::LocationDescriptor{target}.SetSingleStepping(false).UniqueHash() >> 32) & mask;
-            code.MOV(Wscratch0, upper);
-            code.STR(Wscratch0, Xstate, offsetof(A32JitState, upper_location_descriptor));
-        }
-        EmitA32Terminal(code, ctx, IR::Term::LinkBlock{target}, location_written ? target : ctx.block.Location(), false);
-    });
 }
 
 template<>

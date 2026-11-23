@@ -18,13 +18,13 @@ namespace Dynarmic::Backend::Arm64 {
 /// Which blocks were made from which guest memory, for telling which to throw away when that
 /// memory changes.
 ///
-/// Kept by buckets of 64 bytes of guest memory and not by the exact stretches: a block may be
-/// made of several stretches, and popular code is part of very many blocks (every block that
-/// calls a small routine may go on into it). An interval map with a set of blocks for each
-/// interval copies those sets whenever a new stretch cuts an interval in two, which with
-/// thousands of blocks over the same routine took most of the time of making a block. Here a
-/// stretch is a few appends. A block is thrown away when anything in a bucket it took code from
-/// changes: now and then one more than strictly needed, never one less.
+/// Kept by buckets of 64 bytes of guest memory and not by the exact stretches: a block takes
+/// from several places (its code, and each word it holds as a constant), and the same memory
+/// is part of many blocks. An interval map with a set of blocks for each interval copies
+/// those sets whenever a new stretch cuts an interval in two, which with thousands of blocks
+/// over the same memory took most of the time of making a block. Here a stretch is a few
+/// appends. A block is thrown away when anything in a bucket it took from changes: now and
+/// then one more than strictly needed, never one less.
 ///
 /// A block that was thrown away stays listed in its other buckets until those are taken as
 /// well; a block that is no longer there is of no consequence to who asks.

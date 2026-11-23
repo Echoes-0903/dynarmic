@@ -116,15 +116,11 @@ IR::Block TranslateArm(LocationDescriptor descriptor, TranslateCallbacks* tcb, c
             break;
         }
 
-        const bool had_instructions = !block.empty();
-        const auto tail = had_instructions ? std::prev(block.end()) : block.end();
-
         if (const auto arm_instruction = tcb->MemoryReadCode(arm_pc)) {
             visitor.current_instruction_size = 4;
 
             tcb->PreCodeTranslationHook(false, arm_pc, visitor.ir);
             ticks_for_instruction = tcb->GetTicksForCode(false, arm_pc, *arm_instruction);
-            visitor.ticks_for_this_instruction = ticks_for_instruction;
 
             if (options.conditional_instructions_in_blocks && !single_step && CanBeSkippedInPlace(visitor, *arm_instruction)) {
                 visitor.ir.CondBegin(static_cast<IR::Cond>(*arm_instruction >> 28));
@@ -142,32 +138,8 @@ IR::Block TranslateArm(LocationDescriptor descriptor, TranslateCallbacks* tcb, c
             should_continue = visitor.RaiseException(Exception::NoExecuteFault);
         }
 
-        if (options.follow_jumps) {
-            // What the link register is known to hold ends with anything that writes it
-            for (auto iter = had_instructions ? std::next(tail) : block.begin(); iter != block.end(); ++iter) {
-                if (iter->GetOpcode() == IR::Opcode::A32SetRegister && iter->GetArg(0).GetA32RegRef() == Reg::R14) {
-                    visitor.known_return.reset();
-                }
-            }
-            if (visitor.call_return) {
-                visitor.known_return = visitor.call_return;
-                visitor.call_return.reset();
-            }
-        }
-
         if (visitor.cond_state == ConditionalState::Break) {
             break;
-        }
-
-        if (visitor.follow_to) {
-            // The instruction was a jump the block goes on behind: a new stretch begins
-            block.CycleCount() += ticks_for_instruction;
-            visitor.stretches.emplace_back(visitor.stretch_start, arm_pc + 4);
-            visitor.stretch_start = *visitor.follow_to;
-            visitor.ir.current_location = visitor.ir.current_location.SetPC(*visitor.follow_to);
-            visitor.follow_to.reset();
-            visitor.follows++;
-            continue;
         }
 
         visitor.ir.current_location = visitor.ir.current_location.AdvancePC(4);
@@ -187,10 +159,6 @@ IR::Block TranslateArm(LocationDescriptor descriptor, TranslateCallbacks* tcb, c
     ASSERT_MSG(block.HasTerminal(), "Terminal has not been set");
 
     block.SetEndLocation(visitor.ir.current_location);
-    if (!visitor.stretches.empty()) {
-        visitor.stretches.emplace_back(visitor.stretch_start, visitor.ir.current_location.PC());
-        block.Stretches() = std::move(visitor.stretches);
-    }
 
     return block;
 }

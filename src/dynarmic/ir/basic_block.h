@@ -136,13 +136,6 @@ public:
     /// Determines whether or not this basic block has a terminal instruction.
     bool HasTerminal() const;
 
-    /// The stretches of guest code the block is made of, in the order they run, where its
-    /// translation went on at the target of a jump instead of ending there: of each its first
-    /// address and its end (the address behind its last instruction). Empty for a block of
-    /// one stretch, which is the one from Location() to EndLocation().
-    std::vector<std::pair<u32, u32>>& Stretches() { return stretches; }
-    const std::vector<std::pair<u32, u32>>& Stretches() const { return stretches; }
-
     /// The addresses of the words of guest memory whose contents the block holds as constants
     /// (loads from read-only memory at an address known at translation, see
     /// Optimization::A32ConstantMemoryReads). The block is only right while those words are
@@ -178,8 +171,6 @@ private:
     /// Number of cycles this block takes to execute.
     size_t cycle_count = 0;
 
-    /// See Stretches()
-    std::vector<std::pair<u32, u32>> stretches;
     /// See ConstantWords()
     std::vector<u32> constant_words;
 };
