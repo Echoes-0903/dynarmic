@@ -6,6 +6,7 @@
 #include "dynarmic/backend/arm64/emit_arm64.h"
 
 #include <array>
+#include <unordered_set>
 
 #include <oaknut/oaknut.hpp>
 
@@ -14,6 +15,7 @@
 #include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/reg_alloc.h"
 #include "dynarmic/backend/arm64/verbose_debugging_output.h"
+#include "dynarmic/frontend/A32/a32_types.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
@@ -48,7 +50,7 @@ void EmitIR<IR::Opcode::CallHostFunction>(oaknut::CodeGenerator& code, EmitConte
 
 template<>
 void EmitIR<IR::Opcode::PushRSB>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
-    if (!ctx.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer)) {
+    if (!ctx.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) || ctx.conf.look_up_blocks_in_place) {
         return;
     }
 
@@ -193,16 +195,69 @@ static void EmitAddCycles(oaknut::CodeGenerator& code, EmitContext& ctx, size_t 
     }
 }
 
-EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
+EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
     }
 
     EmittedBlockInfo ebi;
 
-    FpsrManager fpsr_manager{code, conf.state_fpsr_offset};
-    RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER};
+    FpsrManager fpsr_manager{code, conf.state_fpsr_offset, conf.guest_fp_status_in_host};
+    RegAlloc reg_alloc{code, fpsr_manager, !conf.pin_guest_registers ? GPR_ORDER : conf.guest_flags_in_host ? GPR_ORDER_PINNED_FLAGS
+                                                                                                            : GPR_ORDER_PINNED,
+                       conf.pin_guest_fp_registers ? FPR_ORDER_PINNED : FPR_ORDER};
+    if (conf.pin_guest_fp_registers) {
+        reg_alloc.PinGuestFpRegisters(conf.state_ext_regs_offset);
+        if (conf.write_into_guest_registers) {
+            reg_alloc.PlanGuestFpRegisterWrites(block);
+        }
+    }
+    if (conf.pin_guest_registers) {
+        reg_alloc.PinGuestRegisters(conf.state_regs_offset);
+        if (conf.write_into_guest_registers) {
+            reg_alloc.PlanGuestRegisterWrites(block);
+        }
+        if (conf.guest_flags_in_host) {
+            reg_alloc.KeepGuestFlagsInHost(conf.state_nzcv_offset, block);
+        }
+    }
     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}};
+
+    if (conf.fp_registers_through_general) {
+        // A read of a floating point register is taken into a general register when every
+        // use of it is one that wants it there
+        std::unordered_set<const IR::Inst*> computed_with;
+        for (const auto& inst : block) {
+            const IR::Opcode op = inst.GetOpcode();
+            for (size_t i = 0; i < inst.NumArgs(); i++) {
+                const IR::Value arg = inst.GetArg(i);
+                if (arg.IsImmediate()) {
+                    continue;
+                }
+                const IR::Inst* const from = arg.GetInst();
+                if (from->GetOpcode() != IR::Opcode::A32GetExtendedRegister32 && from->GetOpcode() != IR::Opcode::A32GetExtendedRegister64) {
+                    continue;
+                }
+                if (conf.pin_guest_fp_registers && from->GetOpcode() == IR::Opcode::A32GetExtendedRegister32 && static_cast<size_t>(from->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::S0) < PINNED_GUEST_FPR_COUNT) {
+                    // A pinned one is in a register already, and stores are made from there
+                    computed_with.insert(from);
+                    continue;
+                }
+                const bool wants_general = ((op == IR::Opcode::A32WriteMemory32 || op == IR::Opcode::A32WriteMemory64) && i == 2)
+                                        || ((op == IR::Opcode::A32SetRegister || op == IR::Opcode::A32SetExtendedRegister32 || op == IR::Opcode::A32SetExtendedRegister64) && i == 1)
+                                        || ((op == IR::Opcode::LeastSignificantWord || op == IR::Opcode::MostSignificantWord) && i == 0);
+                if (!wants_general) {
+                    computed_with.insert(from);
+                }
+            }
+        }
+        for (const auto& inst : block) {
+            const IR::Opcode op = inst.GetOpcode();
+            if ((op == IR::Opcode::A32GetExtendedRegister32 || op == IR::Opcode::A32GetExtendedRegister64) && !computed_with.contains(&inst)) {
+                ctx.fp_register_reads_into_general.insert(&inst);
+            }
+        }
+    }
 
     ebi.entry_point = code.xptr<CodePtr>();
 
@@ -221,6 +276,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
 
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
         IR::Inst* inst = &*iter;
+        reg_alloc.BeginInstruction(inst);
 
         switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)                    \
@@ -244,6 +300,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
             break;
         }
 
+        reg_alloc.FinishInstruction();
         reg_alloc.UpdateAllUses();
         reg_alloc.AssertAllUnlocked();
 
@@ -252,9 +309,15 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
         }
     }
 
-    fpsr_manager.Spill();
+    fpsr_manager.FinishBlock();
 
     reg_alloc.AssertNoMoreUses();
+
+    if (conf.guest_flags_in_host) {
+        // What comes next finds the guest's flags in the host's
+        reg_alloc.BeginInstruction(nullptr);
+        reg_alloc.GuestFlagsToHost();
+    }
 
     EmitAddCycles(code, ctx, block.CycleCount());
     conf.emit_terminal(code, ctx);

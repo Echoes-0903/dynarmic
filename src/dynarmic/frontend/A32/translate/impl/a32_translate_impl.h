@@ -5,6 +5,10 @@
 
 #pragma once
 
+#include <optional>
+#include <utility>
+#include <vector>
+
 #include <mcl/assert.hpp>
 #include <mcl/bit/bit_field.hpp>
 #include <mcl/bit/rotate.hpp>
@@ -24,11 +28,33 @@ struct TranslatorVisitor final {
     using instruction_return_type = bool;
 
     explicit TranslatorVisitor(IR::Block& block, LocationDescriptor descriptor, const TranslationOptions& options)
-            : ir(block, descriptor, options.arch_version), options(options) {}
+            : ir(block, descriptor, options.arch_version), options(options), stretch_start(descriptor.PC()) {}
 
     A32::IREmitter ir;
     ConditionalState cond_state = ConditionalState::None;
+    /// The instruction being translated is one whose code the block skips where its condition
+    /// does not hold: the condition is taken care of
+    bool in_skipped_region = false;
+    /// What the instruction being translated counts for, and how many ways out by a branch
+    /// the block has so far (TranslationOptions::side_exits)
+    u64 ticks_for_this_instruction = 1;
+    u32 side_exits = 0;
     TranslationOptions options;
+
+    // TranslationOptions::follow_jumps
+    /// Where the stretch being translated began, and the stretches before it
+    u32 stretch_start;
+    std::vector<std::pair<u32, u32>> stretches;
+    u32 follows = 0;
+    /// Set by an instruction that is a jump the block goes on behind: where to
+    std::optional<u32> follow_to;
+    /// Set by a call that is followed: what it has put into the link register
+    std::optional<u32> call_return;
+    /// What the link register is known to hold: the return address of the last call that was
+    /// followed, for as long as nothing has written the register since
+    std::optional<u32> known_return;
+    /// Whether the block can go on at `target` instead of ending with a jump there
+    bool CanFollow(u32 target) const;
 
     size_t current_instruction_size;
 

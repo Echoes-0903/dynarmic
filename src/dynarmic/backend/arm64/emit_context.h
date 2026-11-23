@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 #include <oaknut/oaknut.hpp>
@@ -18,6 +19,7 @@
 
 namespace Dynarmic::IR {
 class Block;
+class Inst;
 }  // namespace Dynarmic::IR
 
 namespace Dynarmic::Backend::Arm64 {
@@ -41,6 +43,15 @@ struct EmitContext {
     FastmemManager& fastmem;
 
     std::vector<std::function<void()>> deferred_emits;
+
+    /// Where the code jumps to that skips a conditional instruction (A32CondBegin), until
+    /// the instruction's end is reached
+    std::vector<SharedLabel> skipped_region_ends;
+
+    /// The reads of the guest's floating point registers whose value nothing computes with:
+    /// it goes to memory, to a core register or into another such register (A32,
+    /// fp_registers_through_general). They are read into a general register.
+    std::unordered_set<const IR::Inst*> fp_register_reads_into_general;
 
     FP::FPCR FPCR(bool fpcr_controlled = true) const {
         const FP::FPCR fpcr = conf.descriptor_to_fpcr(block.Location());

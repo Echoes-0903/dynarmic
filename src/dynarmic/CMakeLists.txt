@@ -182,6 +182,7 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
         interface/A32/disassembler.h
         ir/opt/a32_constant_memory_reads_pass.cpp
         ir/opt/a32_get_set_elimination_pass.cpp
+        ir/opt/a32_share_host_addresses_pass.cpp
     )
 endif()
 

@@ -727,6 +727,26 @@ void A32EmitX64::EmitA32BXWritePC(A32EmitContext& ctx, IR::Inst* inst) {
     }
 }
 
+void A32EmitX64::EmitA32CondBegin(A32EmitContext&, IR::Inst*) {
+    ASSERT_FALSE("Conditional instructions are kept in blocks on arm64 hosts only");
+}
+
+void A32EmitX64::EmitA32CondEnd(A32EmitContext&, IR::Inst*) {
+    ASSERT_FALSE("Conditional instructions are kept in blocks on arm64 hosts only");
+}
+
+void A32EmitX64::EmitA32CondExit(A32EmitContext&, IR::Inst*) {
+    ASSERT_FALSE("Blocks have ways out on arm64 hosts only");
+}
+
+void A32EmitX64::EmitA32HostAddress(A32EmitContext&, IR::Inst*) {
+    ASSERT_FALSE("Host addresses are shared between accesses on arm64 hosts only");
+}
+
+void A32EmitX64::EmitA32AddressAt(A32EmitContext&, IR::Inst*) {
+    ASSERT_FALSE("Host addresses are shared between accesses on arm64 hosts only");
+}
+
 void A32EmitX64::EmitA32UpdateUpperLocationDescriptor(A32EmitContext& ctx, IR::Inst*) {
     for (auto& inst : ctx.block) {
         if (inst.GetOpcode() == IR::Opcode::A32BXWritePC) {

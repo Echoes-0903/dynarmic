@@ -157,6 +157,9 @@ bool Inst::ReadsFromCPSR() const {
     case Opcode::A32GetCFlag:
     case Opcode::A32GetGEFlags:
     case Opcode::A32UpdateUpperLocationDescriptor:
+    case Opcode::A32CondBegin:
+    case Opcode::A32CondEnd:
+    case Opcode::A32CondExit:
     case Opcode::A64GetCFlag:
     case Opcode::A64GetNZCVRaw:
     case Opcode::ConditionalSelect32:
@@ -181,6 +184,8 @@ bool Inst::WritesToCPSR() const {
     case Opcode::A32SetGEFlags:
     case Opcode::A32SetGEFlagsCompressed:
     case Opcode::A32UpdateUpperLocationDescriptor:
+    case Opcode::A32CondBegin:
+    case Opcode::A32CondEnd:
     case Opcode::A64SetNZCVRaw:
     case Opcode::A64SetNZCV:
         return true;
@@ -205,6 +210,9 @@ bool Inst::ReadsFromCoreRegister() const {
     case Opcode::A32GetExtendedRegister32:
     case Opcode::A32GetExtendedRegister64:
     case Opcode::A32GetVector:
+    case Opcode::A32CondBegin:
+    case Opcode::A32CondEnd:
+    case Opcode::A32CondExit:
     case Opcode::A64GetW:
     case Opcode::A64GetX:
     case Opcode::A64GetS:
@@ -225,6 +233,8 @@ bool Inst::WritesToCoreRegister() const {
     case Opcode::A32SetExtendedRegister64:
     case Opcode::A32SetVector:
     case Opcode::A32BXWritePC:
+    case Opcode::A32CondBegin:
+    case Opcode::A32CondEnd:
     case Opcode::A64SetW:
     case Opcode::A64SetX:
     case Opcode::A64SetS:
@@ -339,6 +349,13 @@ bool Inst::ReadsFromAndWritesToFPSRCumulativeExceptionBits() const {
     case Opcode::FPSingleToHalf:
     case Opcode::FPDoubleToHalf:
     case Opcode::FPDoubleToSingle:
+    // (The conversions to 16 bits were missing from this list)
+    case Opcode::FPDoubleToFixedS16:
+    case Opcode::FPDoubleToFixedU16:
+    case Opcode::FPHalfToFixedS16:
+    case Opcode::FPHalfToFixedU16:
+    case Opcode::FPSingleToFixedS16:
+    case Opcode::FPSingleToFixedU16:
     case Opcode::FPDoubleToFixedS32:
     case Opcode::FPDoubleToFixedS64:
     case Opcode::FPDoubleToFixedU32:
@@ -543,6 +560,7 @@ bool Inst::IsSetCheckBitOperation() const {
 
 bool Inst::MayHaveSideEffects() const {
     return op == Opcode::PushRSB
+        || op == Opcode::A32CondExit
         || op == Opcode::CallHostFunction
         || op == Opcode::A64DataCacheOperationRaised
         || op == Opcode::A64InstructionCacheOperationRaised
@@ -554,6 +572,10 @@ bool Inst::MayHaveSideEffects() const {
         || WritesToCPSR()
         || WritesToFPCR()
         || WritesToFPSR()
+        // An operation whose result nothing uses may still raise a flag of the floating point
+        // status. (It was removed all the same, flag and all: unseen while a block was a few
+        // instructions, where a result is seldom overwritten before it is read.)
+        || WritesToFPSRCumulativeExceptionBits()
         || AltersExclusiveState()
         || IsMemoryWrite()
         || IsCoprocessorInstruction();

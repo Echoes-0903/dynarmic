@@ -23,7 +23,10 @@ static void EmitCoprocessorException() {
     ASSERT_FALSE("Should raise coproc exception here");
 }
 
-static void CallCoprocCallback(oaknut::CodeGenerator& code, EmitContext& ctx, A32::Coprocessor::Callback callback, IR::Inst* inst = nullptr, std::optional<Argument::copyable_reference> arg0 = {}, std::optional<Argument::copyable_reference> arg1 = {}) {
+/// `one_word`: what the function returns is taken as a 32-bit value. Such a value is used as
+/// it stands where 64 bits are wanted ("zero extend" is another name for its operand), so the
+/// half of the register the function need not have cleared is cleared here.
+static void CallCoprocCallback(oaknut::CodeGenerator& code, EmitContext& ctx, A32::Coprocessor::Callback callback, IR::Inst* inst = nullptr, std::optional<Argument::copyable_reference> arg0 = {}, std::optional<Argument::copyable_reference> arg1 = {}, bool one_word = false) {
     ctx.reg_alloc.PrepareForCall({}, arg0, arg1);
 
     // The function and its argument are host addresses nothing is known about
@@ -37,6 +40,9 @@ static void CallCoprocCallback(oaknut::CodeGenerator& code, EmitContext& ctx, A3
     code.BLR(Xscratch0);
 
     if (inst) {
+        if (one_word) {
+            code.MOV(W0, W0);
+        }
         ctx.reg_alloc.DefineAsRegister(inst, X0);
     }
 }
@@ -178,7 +184,7 @@ void EmitIR<IR::Opcode::A32CoprocGetOneWord>(oaknut::CodeGenerator& code, EmitCo
     }
 
     if (const auto cb = std::get_if<A32::Coprocessor::Callback>(&action)) {
-        CallCoprocCallback(code, ctx, *cb, inst);
+        CallCoprocCallback(code, ctx, *cb, inst, {}, {}, true);
         return;
     }
 

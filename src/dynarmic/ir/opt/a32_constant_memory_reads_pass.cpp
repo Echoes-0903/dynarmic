@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <algorithm>
+
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/opcodes.h"
@@ -10,59 +12,28 @@
 
 namespace Dynarmic::Optimization {
 
+/// A load of a word from an address that is known here, in memory the embedder says nothing
+/// writes (a constant a compiler put next to the code: one guest instruction in twenty-five
+/// of those that run in a game), becomes the word itself. The block then depends on that word
+/// as it depends on its code, and says so (IR::Block::ConstantWords): a block is thrown away
+/// when the word is patched, and a stored one is used only where the word is as it was.
+///
+/// Only whole words at addresses that are multiples of four: that is what such constants are,
+/// and what the bookkeeping of a block is kept in. Loads of other sizes are left as they are.
 void A32ConstantMemoryReads(IR::Block& block, A32::UserCallbacks* cb) {
     for (auto& inst : block) {
-        switch (inst.GetOpcode()) {
-        case IR::Opcode::A32ReadMemory8: {
-            if (!inst.AreAllArgsImmediates()) {
-                break;
-            }
-
-            const u32 vaddr = inst.GetArg(1).GetU32();
-            if (cb->IsReadOnlyMemory(vaddr)) {
-                const u8 value_from_memory = cb->MemoryRead8(vaddr);
-                inst.ReplaceUsesWith(IR::Value{value_from_memory});
-            }
-            break;
+        if (inst.GetOpcode() != IR::Opcode::A32ReadMemory32 || !inst.AreAllArgsImmediates()) {
+            continue;
         }
-        case IR::Opcode::A32ReadMemory16: {
-            if (!inst.AreAllArgsImmediates()) {
-                break;
-            }
-
-            const u32 vaddr = inst.GetArg(1).GetU32();
-            if (cb->IsReadOnlyMemory(vaddr)) {
-                const u16 value_from_memory = cb->MemoryRead16(vaddr);
-                inst.ReplaceUsesWith(IR::Value{value_from_memory});
-            }
-            break;
+        const u32 vaddr = inst.GetArg(1).GetU32();
+        if ((vaddr & 3) != 0 || !cb->IsReadOnlyMemory(vaddr)) {
+            continue;
         }
-        case IR::Opcode::A32ReadMemory32: {
-            if (!inst.AreAllArgsImmediates()) {
-                break;
-            }
-
-            const u32 vaddr = inst.GetArg(1).GetU32();
-            if (cb->IsReadOnlyMemory(vaddr)) {
-                const u32 value_from_memory = cb->MemoryRead32(vaddr);
-                inst.ReplaceUsesWith(IR::Value{value_from_memory});
-            }
-            break;
-        }
-        case IR::Opcode::A32ReadMemory64: {
-            if (!inst.AreAllArgsImmediates()) {
-                break;
-            }
-
-            const u32 vaddr = inst.GetArg(1).GetU32();
-            if (cb->IsReadOnlyMemory(vaddr)) {
-                const u64 value_from_memory = cb->MemoryRead64(vaddr);
-                inst.ReplaceUsesWith(IR::Value{value_from_memory});
-            }
-            break;
-        }
-        default:
-            break;
+        const u32 value_from_memory = cb->MemoryRead32(vaddr);
+        inst.ReplaceUsesWith(IR::Value{value_from_memory});
+        std::vector<u32>& words = block.ConstantWords();
+        if (std::find(words.begin(), words.end(), vaddr) == words.end()) {
+            words.push_back(vaddr);
         }
     }
 }

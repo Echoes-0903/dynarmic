@@ -189,6 +189,10 @@ struct UserConfig {
     /// Recompiled code will use the page_table if this is available, otherwise memory
     /// accesses will hit the memory callbacks.
     bool recompile_on_fastmem_failure = true;
+    /// How often one access has to fault before its block is made again that way. A fault
+    /// is served by the callbacks and costs a few microseconds; the look into the page table
+    /// costs every later run of the access.
+    std::uint32_t fastmem_faults_before_recompile = 8;
 
     /// Determines if we should use the above fastmem_pointer for exclusive reads and
     /// writes. On x64, dynarmic currently relies on x64 cmpxchg semantics which may not
@@ -242,6 +246,79 @@ struct UserConfig {
     /// Where translated blocks are kept for reuse, see CodeCache. Optional.
     /// Only the arm64 backend uses it. It has to outlive the Jit.
     CodeCache* code_cache = nullptr;
+
+    /// arm64 hosts only. The guest's r0 to r14 stay in registers of the host from one block to
+    /// the next, and the state in memory is brought up to date only where something outside the
+    /// generated code may look at it (a callback, the end of a run). Without it every block
+    /// loads the registers it reads from memory and stores the ones it writes.
+    bool pin_guest_registers = false;
+
+    /// With pin_guest_registers. A value that a block computes for a guest register is made
+    /// in that register's host register where the code allows it, instead of in a register of
+    /// its own from which it is then moved.
+    bool write_into_guest_registers = false;
+
+    /// arm64 hosts only. A conditional branch ends the block of the instructions before it
+    /// (see A32::TranslationOptions) instead of being a block of its own.
+    bool fold_conditional_branches = false;
+
+    /// With pin_guest_registers. The guest's N, Z, C and V are the host's own flags wherever
+    /// one block hands over to the next: a condition is tested by a branch alone, and an
+    /// instruction that sets the flags need not carry them into memory.
+    bool guest_flags_in_host_flags = false;
+
+    /// arm64 hosts only. The guest's cumulative floating point flags are the host's own from
+    /// one block to the next, instead of the host's being cleared before the floating point
+    /// instructions of a block and merged into the state in memory after them.
+    bool fp_status_in_host = false;
+
+    /// arm64 hosts only. A value that only passes between a floating point register of the
+    /// guest and memory or a core register is carried in a general register of the host, not
+    /// moved into a floating point register of the host and out again.
+    bool fp_registers_through_general = false;
+
+    /// With pin_guest_registers and the dispatcher's table of blocks (FastDispatch). A return
+    /// or another jump to an address only known when it runs looks its block up in that table
+    /// right where it is, and calls keep no list of the places they will return to: without it
+    /// every call notes its return in a small list (about ten instructions) and every return
+    /// checks the list (ten more).
+    bool look_up_blocks_in_place = false;
+
+    /// arm64 hosts only. The guest's S0 to S15 (D0 to D7) stay in floating point registers of
+    /// the host from one block to the next, as r0 to r14 do with pin_guest_registers, and the
+    /// state in memory is brought up to date where something outside the generated code may
+    /// look at it.
+    bool pin_guest_fp_registers = false;
+
+    /// With guest_flags_in_host_flags. A conditional instruction stays in the block of the
+    /// instructions before it and is jumped over where its condition does not hold (see
+    /// A32::TranslationOptions) instead of ending that block.
+    bool conditional_instructions_in_blocks = false;
+
+    /// With guest_flags_in_host_flags. A conditional branch ahead leaves its block only where
+    /// it is taken, and the block goes on behind it where it is not (see
+    /// A32::TranslationOptions), instead of ending the block either way.
+    bool side_exits = false;
+
+    /// With pin_guest_registers. A block goes on behind a jump whose target is known (a branch
+    /// ahead that is always taken, a call, a return to a call made within the block) instead
+    /// of ending with it, see A32::TranslationOptions.
+    bool follow_jumps = false;
+
+    /// Loads of a word from an address known at translation, in memory that
+    /// UserCallbacks::IsReadOnlyMemory says nothing writes, become the word itself (see
+    /// Optimization::A32ConstantMemoryReads). The embedder must tell the recompiler of every
+    /// change of such a word by InvalidateCacheRange, as it does for code: the blocks that hold
+    /// the word as a constant are thrown away then.
+    bool fold_read_only_loads = false;
+
+    /// With fastmem_pointer and the whole 32-bit address space mirrored there. Accesses of a
+    /// block that go by the same value of a register at fixed distances share the host address
+    /// of that value, and are each one host instruction at their distance from it (see
+    /// Optimization::A32ShareHostAddresses). An access reaches up to a page past the address
+    /// it would have without this: the page behind the 4 GiB at fastmem_pointer must be
+    /// inaccessible, like whatever of those 4 GiB the guest has no memory at.
+    bool share_host_addresses = false;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;

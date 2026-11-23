@@ -38,6 +38,10 @@ struct alignas(16) StackLayout {
     u32 save_host_fpcr;
 
     bool check_bit;
+
+    /// Where the table of blocks by address is (AddressSpace::fast_dispatch_table), for code
+    /// that looks a block up itself
+    const void* fast_dispatch_table;
 };
 
 #ifdef _MSC_VER

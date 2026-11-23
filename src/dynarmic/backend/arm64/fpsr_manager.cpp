@@ -13,10 +13,33 @@ namespace Dynarmic::Backend::Arm64 {
 
 using namespace oaknut::util;
 
-FpsrManager::FpsrManager(oaknut::CodeGenerator& code, size_t state_fpsr_offset)
-        : code{code}, state_fpsr_offset{state_fpsr_offset} {}
+FpsrManager::FpsrManager(oaknut::CodeGenerator& code, size_t state_fpsr_offset, bool guest_status_in_host)
+        : code{code}, state_fpsr_offset{state_fpsr_offset}, guest_status_in_host{guest_status_in_host} {}
+
+void FpsrManager::Overwrite() {
+    // The state is being written
+    fpsr_loaded = false;
+    host_holds_guest_status = false;
+}
+
+void FpsrManager::FinishBlock() {
+    if (guest_status_in_host) {
+        Load();
+    } else {
+        Spill();
+    }
+}
 
 void FpsrManager::Spill() {
+    if (guest_status_in_host) {
+        if (host_holds_guest_status) {
+            code.MRS(Xscratch1, oaknut::SystemReg::FPSR);
+            code.STR(Wscratch1, Xstate, state_fpsr_offset);
+            host_holds_guest_status = false;
+        }
+        return;
+    }
+
     if (!fpsr_loaded)
         return;
 
@@ -29,6 +52,15 @@ void FpsrManager::Spill() {
 }
 
 void FpsrManager::Load() {
+    if (guest_status_in_host) {
+        if (!host_holds_guest_status) {
+            code.LDR(Wscratch2, Xstate, state_fpsr_offset);
+            code.MSR(oaknut::SystemReg::FPSR, Xscratch2);
+            host_holds_guest_status = true;
+        }
+        return;
+    }
+
     if (fpsr_loaded)
         return;
 
@@ -38,6 +70,15 @@ void FpsrManager::Load() {
 }
 
 void FpsrManager::GetFpsr(oaknut::WReg dest) {
+    if (guest_status_in_host) {
+        if (host_holds_guest_status) {
+            code.MRS(dest.toX(), oaknut::SystemReg::FPSR);
+        } else {
+            code.LDR(dest, Xstate, state_fpsr_offset);
+        }
+        return;
+    }
+
     code.LDR(dest, Xstate, state_fpsr_offset);
 
     if (fpsr_loaded) {

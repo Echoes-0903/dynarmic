@@ -15,12 +15,18 @@
 #include <mcl/stdint.hpp>
 #include <mcl/type_traits/is_instance_of_template.hpp>
 #include <oaknut/oaknut.hpp>
+#include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
 
+#include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/value.h"
+
+namespace Dynarmic::IR {
+class Block;
+}  // namespace Dynarmic::IR
 
 namespace Dynarmic::Backend::Arm64 {
 
@@ -281,7 +287,87 @@ public:
     void DefineAsExisting(IR::Inst* inst, Argument& arg);
     void DefineAsRegister(IR::Inst* inst, oaknut::Reg reg);
 
+    /// From here on the guest's r0 to r14 are in the host registers of PINNED_GUEST_GPR at
+    /// every boundary between two IR instructions. regs_offset: where their copies in the
+    /// state are, which calls out are given and may change.
+    void PinGuestRegisters(size_t regs_offset);
+    bool PinsGuestRegisters() const { return pins_guest_registers; }
+    /// The value a guest register has now: the host register itself, for as long as the guest
+    /// register is not written. No code.
+    void DefineAsGuestRegister(IR::Inst* inst, size_t guest_reg);
+    /// Makes a guest register hold a value. Values that stand for what the register held until
+    /// now and are still needed move to another register first.
+    void WriteGuestRegister(size_t guest_reg, Argument& value);
+    // The guest's flags in the host's flags (A32, guest_flags_in_host_flags). At the start of
+    // a block and at its end the host's N, Z, C, V are the guest's. In between they are in the
+    // host's flags, in Xguestflags, in both, or in neither: the last only from where code
+    // overwrote the host's flags to where the guest's are set anew, when nothing in between
+    // looks at them.
+
+    /// Turns it on for a block. nzcv_offset: where the state in memory has the flags, which
+    /// calls out are given and may change.
+    void KeepGuestFlagsInHost(size_t nzcv_offset, IR::Block& block);
+    bool KeepsGuestFlagsInHost() const { return guest_flags_mode; }
+    /// Before the code of each IR instruction
+    void BeginInstruction(const IR::Inst* inst) { current_inst = inst; }
+    /// The host's flags are about to be used for something else
+    void GuestFlagsClobbered();
+    /// The guest's flags in Wguestflags, for reading
+    void GuestFlagsToRegister();
+    /// The guest's flags in the host's flags, for a condition
+    void GuestFlagsToHost();
+    /// The host's flags are the guest's from here on (they were just computed there)
+    void HostFlagsAreGuestFlags();
+    /// Wguestflags was written and holds the guest's flags from here on
+    void RegisterHoldsGuestFlags();
+    /// Whether the value is in the host's flags right now
+    bool IsInHostFlags(const Argument& arg) const;
+    /// Whether no value of the block is in the host's flags
+    bool HostFlagsFree() const { return flags.values.empty(); }
+    /// Where code that was skipped joins the code that skipped it: the register holds the
+    /// guest's flags on one of the two ways at most
+    void GuestFlagsRegisterUnknown() { guest_flags_in_register = false; }
+    /// Whether the value in the host's flags is used for the last time by the instruction that
+    /// is being emitted (which may then put something else there without moving it out)
+    bool HostFlagsValueEndsHere() const { return flags.IsOneRemainingUse(); }
+
+    // The guest's floating point registers S0 to S15 in host registers (A32,
+    // pin_guest_fp_registers): the same as for r0 to r14 above.
+    void PinGuestFpRegisters(size_t ext_regs_offset);
+    bool PinsGuestFpRegister(size_t s_index) const { return pins_guest_fp_registers && s_index < PINNED_GUEST_FPR_COUNT; }
+    void DefineAsGuestFpRegister(IR::Inst* inst, size_t s_index);
+    void WriteGuestFpRegister(size_t s_index, Argument& value);
+    /// Before code that writes a pinned floating point register itself
+    void MoveOutOfGuestFpRegister(size_t s_index);
+    void PlanGuestFpRegisterWrites(IR::Block& block);
+    /// For code that makes a value without asking for a register to write (a load from
+    /// memory): if the value is planned for a pinned floating point register and that register
+    /// is free to take it now, the value is defined as being there and the register's number
+    /// is returned for the code to load into; -1 otherwise. To be called after the instruction's
+    /// arguments were taken.
+    int DefineInGuestFpRegister(IR::Inst* inst);
+    bool IsPlannedForGuestFpRegister(const IR::Inst* inst) const { return guest_fp_write_plans.contains(inst); }
+    /// Whether a value (not an immediate) is in a floating point register right now
+    bool IsInFpRegister(const IR::Value& value) const {
+        if (value.IsImmediate()) {
+            return false;
+        }
+        const auto location = ValueLocation(value.GetInst());
+        return location && location->kind == HostLoc::Kind::Fpr;
+    }
+
+    /// Finds the values of a block that end in a guest register and can be made right there:
+    /// the instruction that makes such a value is then given the guest register's host
+    /// register for its result (see TakeGuestRegisterFor), and writing the guest register
+    /// costs nothing.
+    void PlanGuestRegisterWrites(IR::Block& block);
+    /// At the end of each IR instruction: after a call out, the guest's registers are taken
+    /// from the state again (the call may have changed them, and has overwritten those of the
+    /// host registers that a call need not keep).
+    void FinishInstruction();
+
     void ReadWriteFlags(Argument& read, IR::Inst* write);
+    /// To be called before code that changes the host's flags
     void SpillFlags();
     void SpillAll();
 
@@ -312,6 +398,15 @@ private:
     int RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value);
 
     int AllocateRegister(const std::array<HostLocInfo, 32>& regs, const std::vector<int>& order) const;
+    /// Moves the values that live in a guest register's host register to a register of their own
+    void MoveOutOfGuestRegister(int host_index);
+    /// Moves a value of the block that is in the host's flags to a register; the flags
+    /// themselves stay as they are
+    void MoveValueOutOfFlags();
+    /// The host register of the guest register a value is planned for, if the instruction that
+    /// is being emitted can have it for its result now; -1 otherwise
+    int TakeGuestRegisterFor(const IR::Inst* value);
+    int TakeGuestFpRegisterFor(const IR::Inst* value);
     void SpillGpr(int index);
     void SpillFpr(int index);
     int FindFreeSpill() const;
@@ -334,6 +429,32 @@ private:
     std::array<HostLocInfo, SpillCount> spills;
 
     mutable size_t alloc_candidate_index{};
+
+    bool pins_guest_registers = false;
+    size_t guest_regs_offset = 0;
+    bool reload_guest_registers = false;
+    struct GuestWritePlan {
+        int host;
+        /// The code of the instruction reads all it reads before it writes its result: the
+        /// result may go where one of its operands is
+        bool result_written_last;
+    };
+    tsl::robin_map<const IR::Inst*, GuestWritePlan> guest_write_plans;
+
+    bool pins_guest_fp_registers = false;
+    size_t guest_ext_regs_offset = 0;
+    bool reload_guest_fp_registers = false;
+    tsl::robin_map<const IR::Inst*, GuestWritePlan> guest_fp_write_plans;
+
+    bool guest_flags_mode = false;
+    size_t guest_nzcv_offset = 0;
+    bool guest_flags_in_host = false;
+    bool guest_flags_in_register = false;
+    bool reload_guest_flags = false;
+    const IR::Inst* current_inst = nullptr;
+    /// The IR instructions from which on the guest's flags, as they are before the
+    /// instruction, are not looked at any more before they are set anew
+    tsl::robin_set<const IR::Inst*> guest_flags_unneeded_from;
 
     tsl::robin_set<const IR::Inst*> defined_insts;
 };

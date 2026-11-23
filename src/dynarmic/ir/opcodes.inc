@@ -31,6 +31,9 @@ A32OPC(SetGEFlags,                                          Void,           U32 
 A32OPC(SetGEFlagsCompressed,                                Void,           U32                                                             )
 A32OPC(BXWritePC,                                           Void,           U32                                                             )
 A32OPC(UpdateUpperLocationDescriptor,                       Void,                                                                           )
+A32OPC(CondBegin,                                           Void,           Cond                                                            )
+A32OPC(CondEnd,                                             Void,                                                                           )
+A32OPC(CondExit,                                            Void,           Cond,           U64,            U64                             )
 A32OPC(CallSupervisor,                                      Void,           U32                                                             )
 A32OPC(ExceptionRaised,                                     Void,           U32,            U64                                             )
 A32OPC(DataSynchronizationBarrier,                          Void,                                                                           )
@@ -734,6 +737,11 @@ A32OPC(ExclusiveWriteMemory8,                               U32,            U64,
 A32OPC(ExclusiveWriteMemory16,                              U32,            U64,            U32,            U16,            AccType         )
 A32OPC(ExclusiveWriteMemory32,                              U32,            U64,            U32,            U32,            AccType         )
 A32OPC(ExclusiveWriteMemory64,                              U32,            U64,            U32,            U64,            AccType         )
+// Where the host has the guest memory that a guest address (the value of a register, as a rule)
+// points to, and that place plus a fixed distance standing in for the guest address of an access
+// (see Optimization::A32ShareHostAddresses)
+A32OPC(HostAddress,                                         U64,            U32                                                             )
+A32OPC(AddressAt,                                           U32,            U64,            U32                                             )
 
 // A64 Memory access
 A64OPC(ClearExclusive,                                      Void,                                                                           )

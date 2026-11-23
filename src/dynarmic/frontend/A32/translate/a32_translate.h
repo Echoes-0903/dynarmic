@@ -29,6 +29,27 @@ struct TranslationOptions {
     /// If this is false, we treat the instruction as a NOP.
     /// If this is true, we emit an ExceptionRaised instruction.
     bool hook_hint_instructions = true;
+
+    /// A conditional branch that follows other instructions ends their block with a terminal
+    /// that tests the condition, instead of ending it before the branch and standing in a
+    /// block of its own.
+    bool fold_conditional_branches = false;
+
+    /// A conditional instruction that follows other instructions stays in their block: its
+    /// code is skipped where the condition does not hold (IREmitter::CondBegin). Without it
+    /// the block ends before the instruction, which then begins a block of its own.
+    bool conditional_instructions_in_blocks = false;
+
+    /// A conditional branch ahead does not end the block: where it is taken the block is left
+    /// through a way out of its own (IREmitter::CondExit), where it is not the block goes on
+    /// with what follows the branch.
+    bool side_exits = false;
+
+    /// A jump whose target is known does not end the block where the block can go on there:
+    /// a branch ahead that is always taken, a call, and the return of a routine that was
+    /// called from within the block and has left the link register alone. The block is then
+    /// made of several stretches of guest code (IR::Block::Stretches).
+    bool follow_jumps = false;
 };
 
 /**

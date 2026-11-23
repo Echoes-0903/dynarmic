@@ -126,6 +126,18 @@ void IREmitter::UpdateUpperLocationDescriptor() {
     Inst(Opcode::A32UpdateUpperLocationDescriptor);
 }
 
+void IREmitter::CondBegin(IR::Cond cond) {
+    Inst(Opcode::A32CondBegin, IR::Value{cond});
+}
+
+void IREmitter::CondEnd() {
+    Inst(Opcode::A32CondEnd);
+}
+
+void IREmitter::CondExit(IR::Cond cond, const LocationDescriptor& target, u64 cycles) {
+    Inst(Opcode::A32CondExit, IR::Value{cond}, IR::Value{static_cast<IR::LocationDescriptor>(target).Value()}, IR::Value{cycles});
+}
+
 void IREmitter::CallSupervisor(const IR::U32& value) {
     Inst(Opcode::A32CallSupervisor, value);
 }

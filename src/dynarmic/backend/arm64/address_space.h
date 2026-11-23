@@ -92,7 +92,15 @@ protected:
 
     // A IR::LocationDescriptor will have one current CodePtr.
     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
-    tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
+    /// Locations are addresses in their low half: multiples of four and close to each other.
+    /// Taken as they are for a table whose size is a power of two, three quarters of its
+    /// places would be nobody's first choice and the rest crowded.
+    struct LocationHash {
+        size_t operator()(const IR::LocationDescriptor& descriptor) const noexcept {
+            return static_cast<size_t>((descriptor.Value() * 0x9E3779B97F4A7C15ull) >> 24);
+        }
+    };
+    tsl::robin_map<IR::LocationDescriptor, CodePtr, LocationHash> block_entries;
     std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
     tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
     tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
@@ -105,17 +113,19 @@ protected:
         u64 location_descriptor;
         CodePtr code_ptr;
     };
-    static constexpr size_t FastDispatchBits = 13;
+    static constexpr size_t FastDispatchBits = FastDispatchTableBits;
     /// A value no block has
     static constexpr u64 FastDispatchEmpty = ~u64{0};
     std::vector<FastDispatchEntry> fast_dispatch_table;
 
     static constexpr size_t FastDispatchSlot(u64 location_descriptor) {
-        // Bit 0 of an address is never set, bit 1 only in Thumb code
-        return static_cast<size_t>(location_descriptor >> 1) & ((size_t{1} << FastDispatchBits) - 1);
+        return FastDispatchSlotOf(location_descriptor);
     }
-    /// Every slot empty: to be called whenever a block stops being the code of its location
+    /// Every slot empty: for when every block goes
     void ClearFastDispatchTable();
+    /// The slot of this location empty if it holds it: to be called whenever a block stops
+    /// being the code of its location
+    void ForgetForFastDispatch(IR::LocationDescriptor descriptor);
     void NoteForFastDispatch(IR::LocationDescriptor descriptor, CodePtr entry_point);
 
     ExceptionHandler exception_handler;

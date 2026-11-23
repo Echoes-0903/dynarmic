@@ -88,4 +88,42 @@ void ABI_PopRegisters(oaknut::CodeGenerator& code, RegisterList rl, size_t frame
     code.ADD(SP, SP, frame_info.gprs_size + frame_info.fprs_size);
 }
 
+void EmitStoreGuestRegisters(oaknut::CodeGenerator& code, size_t regs_offset) {
+    using namespace oaknut::util;
+    size_t i = 0;
+    for (; i + 1 < PINNED_GUEST_GPR_COUNT; i += 2) {
+        code.STP(oaknut::WReg{PINNED_GUEST_GPR[i]}, oaknut::WReg{PINNED_GUEST_GPR[i + 1]}, Xstate, regs_offset + i * sizeof(u32));
+    }
+    if (i < PINNED_GUEST_GPR_COUNT) {
+        code.STR(oaknut::WReg{PINNED_GUEST_GPR[i]}, Xstate, regs_offset + i * sizeof(u32));
+    }
+}
+
+void EmitStoreGuestFpRegisters(oaknut::CodeGenerator& code, size_t ext_regs_offset) {
+    using namespace oaknut::util;
+    for (size_t i = 0; i < PINNED_GUEST_FPR_COUNT; i += 2) {
+        code.STP(oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(i)}, oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(i) + 1}, Xstate, ext_regs_offset + i * sizeof(u32));
+    }
+}
+
+void EmitLoadGuestFpRegisters(oaknut::CodeGenerator& code, size_t ext_regs_offset) {
+    using namespace oaknut::util;
+    for (size_t i = 0; i < PINNED_GUEST_FPR_COUNT; i += 2) {
+        code.LDP(oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(i)}, oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(i) + 1}, Xstate, ext_regs_offset + i * sizeof(u32));
+    }
+}
+
+void EmitLoadGuestRegisters(oaknut::CodeGenerator& code, size_t regs_offset) {
+    using namespace oaknut::util;
+    // A load into the lower half of a register clears its upper half: code that takes a guest
+    // register for a 64-bit value (an address) relies on that
+    size_t i = 0;
+    for (; i + 1 < PINNED_GUEST_GPR_COUNT; i += 2) {
+        code.LDP(oaknut::WReg{PINNED_GUEST_GPR[i]}, oaknut::WReg{PINNED_GUEST_GPR[i + 1]}, Xstate, regs_offset + i * sizeof(u32));
+    }
+    if (i < PINNED_GUEST_GPR_COUNT) {
+        code.LDR(oaknut::WReg{PINNED_GUEST_GPR[i]}, Xstate, regs_offset + i * sizeof(u32));
+    }
+}
+
 }  // namespace Dynarmic::Backend::Arm64

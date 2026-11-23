@@ -207,6 +207,13 @@ void EmitIR<IR::Opcode::ConditionalSelect32>(oaknut::CodeGenerator& code, EmitCo
     auto Wthen = ctx.reg_alloc.ReadW(args[1]);
     auto Welse = ctx.reg_alloc.ReadW(args[2]);
     RegAlloc::Realize(Wresult, Wthen, Welse);
+
+    if (ctx.conf.guest_flags_in_host) {
+        ctx.reg_alloc.GuestFlagsToHost();
+        code.CSEL(Wresult, Wthen, Welse, static_cast<oaknut::Cond>(cond));
+        return;
+    }
+
     ctx.reg_alloc.SpillFlags();
 
     // TODO: FSEL for fprs
@@ -224,6 +231,13 @@ void EmitIR<IR::Opcode::ConditionalSelect64>(oaknut::CodeGenerator& code, EmitCo
     auto Xthen = ctx.reg_alloc.ReadX(args[1]);
     auto Xelse = ctx.reg_alloc.ReadX(args[2]);
     RegAlloc::Realize(Xresult, Xthen, Xelse);
+
+    if (ctx.conf.guest_flags_in_host) {
+        ctx.reg_alloc.GuestFlagsToHost();
+        code.CSEL(Xresult, Xthen, Xelse, static_cast<oaknut::Cond>(cond));
+        return;
+    }
+
     ctx.reg_alloc.SpillFlags();
 
     // TODO: FSEL for fprs

@@ -12,6 +12,9 @@
 namespace Dynarmic::A32 {
 
 bool TranslatorVisitor::ArmConditionPassed(Cond cond) {
+    if (in_skipped_region) {
+        return true;
+    }
     return IsConditionPassed(*this, cond);
 }
 

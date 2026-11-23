@@ -104,4 +104,25 @@ void EmitIR<IR::Opcode::A32ExclusiveWriteMemory64>(oaknut::CodeGenerator& code, 
     EmitExclusiveWriteMemory<64>(code, ctx, inst);
 }
 
+/// Where the host has the memory a guest address points to: the beginning of the guest's
+/// address space in the host's plus the address
+template<>
+void EmitIR<IR::Opcode::A32HostAddress>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    auto Wguest = ctx.reg_alloc.ReadW(args[0]);
+    auto Xhost = ctx.reg_alloc.WriteX(inst);
+    RegAlloc::Realize(Wguest, Xhost);
+
+    code.ADD(Xhost, Xfastmem, oaknut::RReg{*Wguest}, oaknut::AddSubExt::UXTW);
+}
+
+/// Stands for a guest address but is no value of its own: it is in the register of the host
+/// address it is a distance from, and the access that takes it as its address is made there
+/// at that distance (see EmitReadMemory, EmitWriteMemory)
+template<>
+void EmitIR<IR::Opcode::A32AddressAt>(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.DefineAsExisting(inst, args[0]);
+}
+
 }  // namespace Dynarmic::Backend::Arm64

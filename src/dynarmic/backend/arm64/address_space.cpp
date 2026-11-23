@@ -92,12 +92,21 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
         // and the currently executing block may have references to itself which need to be unlinked.
         RelinkForDescriptor(descriptor, nullptr);
 
+        // Only what goes is forgotten: the table is large, and a game that changes a little
+        // code now and then would otherwise look every block up anew each time
+        ForgetForFastDispatch(descriptor);
+
         block_entries.erase(iter);
     }
 
-    ClearFastDispatchTable();
-
     ProtectCodeMemory();
+}
+
+void AddressSpace::ForgetForFastDispatch(IR::LocationDescriptor descriptor) {
+    FastDispatchEntry& entry = fast_dispatch_table[FastDispatchSlot(descriptor.Value())];
+    if (entry.location_descriptor == descriptor.Value()) {
+        entry = FastDispatchEntry{FastDispatchEmpty, nullptr};
+    }
 }
 
 void AddressSpace::ClearFastDispatchTable() {
@@ -148,7 +157,7 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
 
     UnprotectCodeMemory();
 
-    EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
+    EmittedBlockInfo block_info = EmitArm64(code, block, GetEmitConfig(), fastmem_manager);
 
     ASSERT(block_entries.insert({block.Location(), block_info.entry_point}).second);
     ASSERT(reverse_block_entries.insert({block_info.entry_point, block.Location()}).second);
@@ -407,8 +416,10 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
 
         if (patch_entry->second.recompile) {
             const auto marker = patch_entry->second.marker;
-            fastmem_manager.MarkDoNotFastmem(marker);
-            InvalidateBasicBlocks({std::get<0>(marker)});
+            if (fastmem_manager.FaultedOftenEnough(marker)) {
+                fastmem_manager.MarkDoNotFastmem(marker);
+                InvalidateBasicBlocks({std::get<0>(marker)});
+            }
         }
 
         return fc;
