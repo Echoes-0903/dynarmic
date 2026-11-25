@@ -117,6 +117,12 @@ IR::Block TranslateArm(LocationDescriptor descriptor, TranslateCallbacks* tcb, c
         }
 
         if (const auto arm_instruction = tcb->MemoryReadCode(arm_pc)) {
+            if (options.stop_before && arm_pc != descriptor.PC() && options.stop_before(arm_pc, *arm_instruction)) {
+                visitor.ir.SetTerm(IR::Term::LinkBlockFast{visitor.ir.current_location});
+                should_continue = false;
+                break;
+            }
+
             visitor.current_instruction_size = 4;
 
             tcb->PreCodeTranslationHook(false, arm_pc, visitor.ir);

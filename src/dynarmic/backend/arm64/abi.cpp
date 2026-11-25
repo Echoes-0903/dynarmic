@@ -88,6 +88,12 @@ void ABI_PopRegisters(oaknut::CodeGenerator& code, RegisterList rl, size_t frame
     code.ADD(SP, SP, frame_info.gprs_size + frame_info.fprs_size);
 }
 
+void EmitDirectBases(oaknut::CodeGenerator& code) {
+    for (const DirectBase& base : DIRECT_BASES) {
+        code.ADD(oaknut::XReg{base.host}, Xfastmem, base.distance);
+    }
+}
+
 void EmitStoreGuestRegisters(oaknut::CodeGenerator& code, size_t regs_offset) {
     using namespace oaknut::util;
     size_t i = 0;
@@ -99,17 +105,17 @@ void EmitStoreGuestRegisters(oaknut::CodeGenerator& code, size_t regs_offset) {
     }
 }
 
-void EmitStoreGuestFpRegisters(oaknut::CodeGenerator& code, size_t ext_regs_offset) {
+void EmitStoreGuestFpRegisters(oaknut::CodeGenerator& code, size_t ext_regs_offset, size_t count) {
     using namespace oaknut::util;
-    for (size_t i = 0; i < PINNED_GUEST_FPR_COUNT; i += 2) {
-        code.STP(oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(i)}, oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(i) + 1}, Xstate, ext_regs_offset + i * sizeof(u32));
+    for (size_t i = 0; i < count; i += 2) {
+        code.STP(oaknut::SReg{PinnedGuestFpr(i)}, oaknut::SReg{PinnedGuestFpr(i + 1)}, Xstate, ext_regs_offset + i * sizeof(u32));
     }
 }
 
-void EmitLoadGuestFpRegisters(oaknut::CodeGenerator& code, size_t ext_regs_offset) {
+void EmitLoadGuestFpRegisters(oaknut::CodeGenerator& code, size_t ext_regs_offset, size_t count) {
     using namespace oaknut::util;
-    for (size_t i = 0; i < PINNED_GUEST_FPR_COUNT; i += 2) {
-        code.LDP(oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(i)}, oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(i) + 1}, Xstate, ext_regs_offset + i * sizeof(u32));
+    for (size_t i = 0; i < count; i += 2) {
+        code.LDP(oaknut::SReg{PinnedGuestFpr(i)}, oaknut::SReg{PinnedGuestFpr(i + 1)}, Xstate, ext_regs_offset + i * sizeof(u32));
     }
 }
 

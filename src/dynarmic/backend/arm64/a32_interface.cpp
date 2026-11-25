@@ -28,7 +28,9 @@ struct Jit::Impl final {
             : jit_interface(jit_interface)
             , conf(conf)
             , current_address_space(conf)
-            , core(conf) {}
+            , core(conf) {
+        current_address_space.SetThreadWords(current_state);
+    }
 
     HaltReason Run() {
         ASSERT(!jit_interface->is_executing);
@@ -76,6 +78,7 @@ struct Jit::Impl final {
 
     void Reset() {
         current_state = {};
+        current_address_space.SetThreadWords(current_state);
     }
 
     void HaltExecution(HaltReason hr) {
@@ -131,7 +134,7 @@ struct Jit::Impl final {
     std::vector<Jit::BlockLocation> GetBlockLocations() const {
         std::vector<Jit::BlockLocation> result;
         for (const auto& [entry_point, size, descriptor] : current_address_space.GetBlockLocations()) {
-            result.push_back(Jit::BlockLocation{reinterpret_cast<std::uintptr_t>(entry_point), size, descriptor.Value()});
+            result.push_back(Jit::BlockLocation{reinterpret_cast<std::uintptr_t>(entry_point), size, descriptor.Value(), current_address_space.GetInstructionOffsets(entry_point)});
         }
         return result;
     }

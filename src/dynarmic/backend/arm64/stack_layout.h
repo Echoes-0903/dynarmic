@@ -42,6 +42,13 @@ struct alignas(16) StackLayout {
     /// Where the table of blocks by address is (AddressSpace::fast_dispatch_table), for code
     /// that looks a block up itself
     const void* fast_dispatch_table;
+
+    /// The page table, where its register is used for something else
+    const void* page_table;
+    /// And where to look for whether to stop, likewise
+    const volatile void* halt_reason;
+    /// What accesses may do on each page (UserConfig::page_access)
+    const void* page_access;
 };
 
 #ifdef _MSC_VER

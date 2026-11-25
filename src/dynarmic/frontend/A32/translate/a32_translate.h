@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <functional>
+
 #include <mcl/stdint.hpp>
 
 #include "dynarmic/interface/A32/arch_version.h"
@@ -39,6 +41,10 @@ struct TranslationOptions {
     /// code is skipped where the condition does not hold (IREmitter::CondBegin). Without it
     /// the block ends before the instruction, which then begins a block of its own.
     bool conditional_instructions_in_blocks = false;
+
+    /// If given, a block of ARM code ends before an instruction (not its first) that this says
+    /// yes to.
+    std::function<bool(u32 pc, u32 instruction)> stop_before = {};
 };
 
 /**

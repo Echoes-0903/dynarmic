@@ -148,12 +148,12 @@ static void EmitBlockLookup(oaknut::CodeGenerator& code, EmitContext& ctx) {
 }
 
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::PopRSBHint, IR::LocationDescriptor, bool is_single_step) {
-    if (ctx.conf.look_up_blocks_in_place && !is_single_step) {
+    if (ctx.conf.look_up_blocks_in_place && !is_single_step && !ctx.conf.direct_bases) {
         EmitBlockLookup(code, ctx);
         return;
     }
 
-    if (ctx.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !is_single_step) {
+    if (ctx.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !ctx.conf.look_up_blocks_in_place && !is_single_step) {
         oaknut::Label fail;
 
         if (ctx.conf.enable_cycle_counting && ctx.conf.pin_guest_registers) {
@@ -190,7 +190,7 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Po
 }
 
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::FastDispatchHint, IR::LocationDescriptor, bool is_single_step) {
-    if (ctx.conf.look_up_blocks_in_place && !is_single_step) {
+    if (ctx.conf.look_up_blocks_in_place && !is_single_step && !ctx.conf.direct_bases) {
         EmitBlockLookup(code, ctx);
         return;
     }
@@ -216,7 +216,12 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Ch
 
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
     oaknut::Label fail;
-    code.LDAR(Wscratch0, Xhalt);
+    if (ctx.conf.page_table_on_stack) {
+        code.LDR(Xscratch1, SP, offsetof(StackLayout, halt_reason));
+        code.LDAR(Wscratch0, Xscratch1);
+    } else {
+        code.LDAR(Wscratch0, Xhalt);
+    }
     code.CBNZ(Wscratch0, fail);
     EmitA32Terminal(code, ctx, terminal.else_, initial_location, is_single_step);
     code.l(fail);
@@ -298,7 +303,7 @@ void EmitIR<IR::Opcode::A32GetExtendedRegister32>(oaknut::CodeGenerator& code, E
         if (ctx.fp_register_reads_into_general.contains(inst)) {
             auto Wresult = ctx.reg_alloc.WriteW(inst);
             RegAlloc::Realize(Wresult);
-            code.FMOV(Wresult, oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(index)});
+            code.FMOV(Wresult, oaknut::SReg{PinnedGuestFpr(index)});
         } else {
             ctx.reg_alloc.DefineAsGuestFpRegister(inst, index);
         }
@@ -326,7 +331,7 @@ void EmitIR<IR::Opcode::A32GetExtendedRegister32>(oaknut::CodeGenerator& code, E
 static void EmitPinnedFpToState(oaknut::CodeGenerator& code, EmitContext& ctx, size_t first, size_t count) {
     for (size_t s = first; s < first + count; s += 2) {
         if (ctx.reg_alloc.PinsGuestFpRegister(s)) {
-            code.STP(oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(s)}, oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(s) + 1}, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * s);
+            code.STP(oaknut::SReg{PinnedGuestFpr(s)}, oaknut::SReg{PinnedGuestFpr(s + 1)}, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * s);
         }
     }
 }
@@ -334,7 +339,7 @@ static void EmitPinnedFpToState(oaknut::CodeGenerator& code, EmitContext& ctx, s
 static void EmitPinnedFpFromState(oaknut::CodeGenerator& code, EmitContext& ctx, size_t first, size_t count) {
     for (size_t s = first; s < first + count; s += 2) {
         if (ctx.reg_alloc.PinsGuestFpRegister(s)) {
-            code.LDP(oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(s)}, oaknut::SReg{PINNED_GUEST_FPR_FIRST + static_cast<int>(s) + 1}, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * s);
+            code.LDP(oaknut::SReg{PinnedGuestFpr(s)}, oaknut::SReg{PinnedGuestFpr(s + 1)}, Xstate, offsetof(A32JitState, ext_regs) + sizeof(u32) * s);
         }
     }
 }
@@ -367,8 +372,8 @@ void EmitIR<IR::Opcode::A32GetExtendedRegister64>(oaknut::CodeGenerator& code, E
 
     if (ctx.reg_alloc.PinsGuestFpRegister(index * 2 + 1)) {
         // A double register of the guest is two of the pinned single ones
-        const oaknut::SReg Slow{PINNED_GUEST_FPR_FIRST + static_cast<int>(index * 2)};
-        const oaknut::QReg Qhigh{PINNED_GUEST_FPR_FIRST + static_cast<int>(index * 2) + 1};
+        const oaknut::SReg Slow{PinnedGuestFpr(index * 2)};
+        const oaknut::QReg Qhigh{PinnedGuestFpr(index * 2 + 1)};
         if (ctx.fp_register_reads_into_general.contains(inst)) {
             auto Xresult = ctx.reg_alloc.WriteX(inst);
             RegAlloc::Realize(Xresult);
@@ -458,8 +463,8 @@ void EmitIR<IR::Opcode::A32SetExtendedRegister64>(oaknut::CodeGenerator& code, E
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     if (ctx.reg_alloc.PinsGuestFpRegister(index * 2 + 1)) {
-        const oaknut::SReg Slow{PINNED_GUEST_FPR_FIRST + static_cast<int>(index * 2)};
-        const oaknut::SReg Shigh{PINNED_GUEST_FPR_FIRST + static_cast<int>(index * 2) + 1};
+        const oaknut::SReg Slow{PinnedGuestFpr(index * 2)};
+        const oaknut::SReg Shigh{PinnedGuestFpr(index * 2 + 1)};
         if (args[1].IsImmediate() || args[1].IsInGpr()) {
             auto Xvalue = ctx.reg_alloc.ReadX(args[1]);
             RegAlloc::Realize(Xvalue);
@@ -1086,11 +1091,18 @@ void EmitIR<IR::Opcode::A32SetFpscr>(oaknut::CodeGenerator& code, EmitContext& c
     code.AND(Wscratch0, Wscratch0, 0x0000'ffff);
     code.ORR(Wscratch0, Wscratch0, Wscratch1);
     code.STR(Wscratch0, Xstate, offsetof(A32JitState, upper_location_descriptor));
+    // The host's floating point instructions round as the guest's do from here on, and not from the
+    // next time the guest is run
+    code.MSR(oaknut::SystemReg::FPCR, Xscratch1);
 
     code.MOV(Wscratch0, 0x0800'009f);
     code.AND(Wscratch0, Wfpscr, Wscratch0);
     code.AND(Wscratch1, Wfpscr, 0xf000'0000);
     code.STP(Wscratch0, Wscratch1, Xstate, offsetof(A32JitState, fpsr));
+
+    if (ctx.conf.page_table_on_stack) {
+        EmitRelocation(code, ctx, LinkTarget::RefreshEntryTable);
+    }
 }
 
 template<>

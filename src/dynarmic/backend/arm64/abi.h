@@ -79,6 +79,35 @@ constexpr size_t PINNED_GUEST_FPR_COUNT = 16;
 constexpr int PINNED_GUEST_FPR_FIRST = 16;
 constexpr std::initializer_list<int> FPR_ORDER_PINNED{8, 9, 10, 11, 12, 13, 14, 15};
 
+/// Where the direct translator is in use, S16 to S23 are pinned as well, in V8 to V15: what is
+/// left for values within a block of the recompiler proper is then FPR_ORDER_PINNED_MORE.
+constexpr size_t PINNED_GUEST_FPR_COUNT_MORE = 24;
+constexpr std::initializer_list<int> FPR_ORDER_PINNED_MORE{3, 4, 5, 6, 7};
+
+/// The host register of a pinned S register of the guest
+constexpr int PinnedGuestFpr(size_t s_index) {
+    return s_index < PINNED_GUEST_FPR_COUNT ? PINNED_GUEST_FPR_FIRST + static_cast<int>(s_index)
+                                            : 8 + static_cast<int>(s_index - PINNED_GUEST_FPR_COUNT);
+}
+
+/// The S register of the guest that a host register is for
+constexpr size_t GuestOfPinnedFpr(int host) {
+    return host >= PINNED_GUEST_FPR_FIRST ? static_cast<size_t>(host - PINNED_GUEST_FPR_FIRST)
+                                          : PINNED_GUEST_FPR_COUNT + static_cast<size_t>(host - 8);
+}
+
+/// Where the direct translator is in use: host registers that hold the host address of the
+/// guest's address space plus a distance, the distances that most accesses are at whose base
+/// register is used for nothing else. An access at one of them is one instruction, whatever the
+/// register holds in its upper half. They are none of what the recompiler proper keeps
+/// anything in from one block to the next.
+struct DirectBase {
+    int distance;
+    int host;
+};
+constexpr std::array<DirectBase, 5> DIRECT_BASES{{{4, 0}, {8, 1}, {12, 3}, {16, 5}, {20, 6}}};
+void EmitDirectBases(oaknut::CodeGenerator& code);
+
 using RegisterList = u64;
 
 constexpr RegisterList ToRegList(oaknut::Reg reg) {
@@ -108,9 +137,10 @@ void ABI_PopRegisters(oaknut::CodeGenerator& code, RegisterList rl, size_t stack
 void EmitStoreGuestRegisters(oaknut::CodeGenerator& code, size_t regs_offset);
 void EmitLoadGuestRegisters(oaknut::CodeGenerator& code, size_t regs_offset);
 
-/// The guest's S0 to S15 between their host registers and the state in memory (the array of
-/// 32-bit words at ext_regs_offset from Xstate). Uses no other register and leaves the flags.
-void EmitStoreGuestFpRegisters(oaknut::CodeGenerator& code, size_t ext_regs_offset);
-void EmitLoadGuestFpRegisters(oaknut::CodeGenerator& code, size_t ext_regs_offset);
+/// The guest's S0 up to S(count - 1) between their host registers and the state in memory (the
+/// array of 32-bit words at ext_regs_offset from Xstate). Uses no other register and leaves the
+/// flags.
+void EmitStoreGuestFpRegisters(oaknut::CodeGenerator& code, size_t ext_regs_offset, size_t count);
+void EmitLoadGuestFpRegisters(oaknut::CodeGenerator& code, size_t ext_regs_offset, size_t count);
 
 }  // namespace Dynarmic::Backend::Arm64

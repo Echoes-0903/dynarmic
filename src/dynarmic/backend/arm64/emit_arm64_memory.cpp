@@ -17,6 +17,7 @@
 #include "dynarmic/backend/arm64/fastmem.h"
 #include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/reg_alloc.h"
+#include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/ir/acc_type.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
@@ -301,7 +302,12 @@ std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::Cod
         code.B(NE, *fallback);
     }
 
-    code.LDR(Xscratch0, Xpagetable, Xscratch0, LSL, 3);
+    if (ctx.conf.page_table_on_stack) {
+        code.LDR(Xscratch1, SP, offsetof(StackLayout, page_table));
+        code.LDR(Xscratch0, Xscratch1, Xscratch0, LSL, 3);
+    } else {
+        code.LDR(Xscratch0, Xpagetable, Xscratch0, LSL, 3);
+    }
 
     if (ctx.conf.page_table_pointer_mask_bits != 0) {
         const u64 mask = u64(~u64(0)) << ctx.conf.page_table_pointer_mask_bits;

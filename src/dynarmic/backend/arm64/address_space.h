@@ -5,12 +5,14 @@
 
 #pragma once
 
-#include <map>
+#include <deque>
+#include <memory>
 #include <optional>
 #include <span>
 #include <tuple>
 #include <vector>
 
+#include <mcl/assert.hpp>
 #include <mcl/stdint.hpp>
 #include <oaknut/code_block.hpp>
 #include <oaknut/oaknut.hpp>
@@ -18,6 +20,7 @@
 #include <tsl/robin_set.h>
 
 #include "dynarmic/backend/arm64/emit_arm64.h"
+#include "dynarmic/backend/arm64/entry_table.h"
 #include "dynarmic/backend/arm64/fastmem.h"
 #include "dynarmic/interface/halt_reason.h"
 #include "dynarmic/ir/basic_block.h"
@@ -27,7 +30,8 @@ namespace Dynarmic::Backend::Arm64 {
 
 class AddressSpace {
 public:
-    explicit AddressSpace(size_t code_cache_size);
+    /// low_code: the code is wanted in the host's first 4 GiB, if there is room
+    explicit AddressSpace(size_t code_cache_size, bool low_code = false);
     virtual ~AddressSpace();
 
     virtual IR::Block GenerateIR(IR::LocationDescriptor) const = 0;
@@ -50,6 +54,8 @@ public:
 
     /// Entry point, size of the host code and location of every block
     std::vector<std::tuple<CodePtr, size_t, IR::LocationDescriptor>> GetBlockLocations() const;
+    /// Of the code that starts there, see EmittedBlockInfo
+    std::vector<std::pair<u32, u32>> GetInstructionOffsets(CodePtr entry_point) const;
 
 protected:
     virtual EmitConfig GetEmitConfig() = 0;
@@ -66,6 +72,26 @@ protected:
     /// at the current position, links it and makes it the code of the location.
     CodePtr EmitStoredBlock(IR::LocationDescriptor descriptor, std::span<const std::byte> stored_code, EmittedBlockInfo block_info);
 
+    /// Called before anything else is tried for a location there is no code for. Returns its
+    /// entry point, or nullptr.
+    virtual CodePtr EmitDirect(IR::LocationDescriptor) { return nullptr; }
+
+    /// Places code with more than one entry (EmittedBlockInfo::entries), links it and makes it the
+    /// code of all of them there is no code for yet. One of those is `handle`, which the code is
+    /// known by. When one of the entries goes, all go. To be called between BeginPlacing, which
+    /// makes sure there is room for some pieces of code, and EndPlacing, before which none of them
+    /// may be run: what the processor has to be told of new code it is told once for all of them.
+    void BeginPlacing();
+    bool HasRoomForMore() { return GetRemainingSize() >= 2 * PLACING_ROOM; }
+    void PlaceRegion(IR::LocationDescriptor handle, std::span<const u32> region_code, std::span<const Relocation> relocations, EmittedBlockInfo block_info);
+    void EndPlacing();
+    static constexpr size_t PLACING_ROOM = 1024 * 1024;
+
+    /// An access in directly translated code has faulted: where to go on
+    virtual FakeCall DirectFault(const EmittedBlockInfo&, u64) {
+        ASSERT_FALSE("No direct code here");
+    }
+
     void ProtectCodeMemory() {
 #if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
         mem.protect();
@@ -80,14 +106,16 @@ protected:
 
     size_t GetRemainingSize();
     EmittedBlockInfo Emit(IR::Block ir_block);
-    void Link(EmittedBlockInfo& block);
-    void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
+    void Link(const EmittedBlockInfo& block);
+    void ResolveRelocations(CodePtr entry_point, std::span<const Relocation> relocations);
+    void LinkToBlocks(const EmittedBlockInfo& block);
+    void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const BlockLinks::Link* first, const BlockLinks::Link* last);
     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
 
     FakeCall FastmemCallback(u64 host_pc);
 
     const size_t code_cache_size;
-    oaknut::CodeBlock mem;
+    CodeMemory mem;
     oaknut::CodeGenerator code;
 
     // A IR::LocationDescriptor will have one current CodePtr.
@@ -101,9 +129,30 @@ protected:
         }
     };
     tsl::robin_map<IR::LocationDescriptor, CodePtr, LocationHash> block_entries;
-    std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
-    tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
-    tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
+
+    /// Every piece of code in the order of where it is, which is the order they were made in
+    struct PlacedCode {
+        CodePtr start;
+        IR::LocationDescriptor location;
+        const EmittedBlockInfo* info;
+    };
+    std::vector<PlacedCode> placed_code;
+    /// (Where one of them is stays as it is until all of them go)
+    std::deque<EmittedBlockInfo> block_infos;
+    const EmittedBlockInfo& NotePlaced(IR::LocationDescriptor location, EmittedBlockInfo&& info);
+    /// The last piece that begins there or before
+    const PlacedCode* FindPlaced(CodePtr host_pc) const;
+
+    /// The code that goes to a location: one piece for most of them
+    struct References {
+        const EmittedBlockInfo* first = nullptr;
+        std::vector<const EmittedBlockInfo*> more;
+    };
+    tsl::robin_map<IR::LocationDescriptor, References, LocationHash> block_references;
+    /// Between BeginPlacing and EndPlacing: where the new code begins, and what has changed in code
+    /// that was there before
+    CodePtr placing_from = nullptr;
+    std::vector<u32*> changed_words;
 
     /// Blocks the dispatcher was last asked for, by where they begin: one slot for each value
     /// of the low bits of the address. The dispatcher's code looks here first and only
@@ -127,6 +176,9 @@ protected:
     /// being the code of its location
     void ForgetForFastDispatch(IR::LocationDescriptor descriptor);
     void NoteForFastDispatch(IR::LocationDescriptor descriptor, CodePtr entry_point);
+    /// The same for whatever table an architecture has besides
+    virtual void ForgetEntry(IR::LocationDescriptor) {}
+    virtual void ForgetAllEntries() {}
 
     ExceptionHandler exception_handler;
     FastmemManager fastmem_manager;
@@ -170,6 +222,11 @@ protected:
         void* exclusive_write_memory_32;
         void* exclusive_write_memory_64;
         void* exclusive_write_memory_128;
+
+        void* direct_soft_access;
+        void* direct_slow_access;
+        void* direct_miss;
+        void* refresh_entry_table;
 
         void* call_svc;
         void* exception_raised;

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "dynarmic/interface/A32/config.h"
@@ -97,6 +98,10 @@ public:
         std::uintptr_t host_address;
         std::size_t host_size;
         std::uint64_t location;  ///< The block's location descriptor, the guest PC in its low 32 bits
+        /// Where the code of each of the guest's instructions begins, where that is known: offset
+        /// and guest PC. Bit 0 of the PC: what a basic block does at its end, after that
+        /// instruction. Bit 1: code that belongs to no instruction.
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> instruction_offsets = {};
     };
 
     /// The blocks translated so far. Empty on hosts where this is not implemented.

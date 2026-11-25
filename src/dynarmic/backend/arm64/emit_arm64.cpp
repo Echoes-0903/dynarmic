@@ -205,9 +205,10 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const 
     FpsrManager fpsr_manager{code, conf.state_fpsr_offset, conf.guest_fp_status_in_host};
     RegAlloc reg_alloc{code, fpsr_manager, !conf.pin_guest_registers ? GPR_ORDER : conf.guest_flags_in_host ? GPR_ORDER_PINNED_FLAGS
                                                                                                             : GPR_ORDER_PINNED,
-                       conf.pin_guest_fp_registers ? FPR_ORDER_PINNED : FPR_ORDER};
+                       !conf.pin_guest_fp_registers ? FPR_ORDER : conf.pinned_guest_fp_count > PINNED_GUEST_FPR_COUNT ? FPR_ORDER_PINNED_MORE
+                                                                                                                    : FPR_ORDER_PINNED};
     if (conf.pin_guest_fp_registers) {
-        reg_alloc.PinGuestFpRegisters(conf.state_ext_regs_offset);
+        reg_alloc.PinGuestFpRegisters(conf.state_ext_regs_offset, conf.pinned_guest_fp_count);
         if (conf.write_into_guest_registers) {
             reg_alloc.PlanGuestFpRegisterWrites(block);
         }
@@ -238,7 +239,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const 
                 if (from->GetOpcode() != IR::Opcode::A32GetExtendedRegister32 && from->GetOpcode() != IR::Opcode::A32GetExtendedRegister64) {
                     continue;
                 }
-                if (conf.pin_guest_fp_registers && from->GetOpcode() == IR::Opcode::A32GetExtendedRegister32 && static_cast<size_t>(from->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::S0) < PINNED_GUEST_FPR_COUNT) {
+                if (conf.pin_guest_fp_registers && from->GetOpcode() == IR::Opcode::A32GetExtendedRegister32 && static_cast<size_t>(from->GetArg(0).GetA32ExtRegRef()) - static_cast<size_t>(A32::ExtReg::S0) < conf.pinned_guest_fp_count) {
                     // A pinned one is in a register already, and stores are made from there
                     computed_with.insert(from);
                     continue;
@@ -272,6 +273,23 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const 
         conf.emit_condition_failed_terminal(code, ctx);
 
         code.l(pass);
+    }
+
+    if (conf.tagged_registers) {
+        // Values here are the guest's registers as 64-bit registers with nothing above the
+        // word
+        u32 cleaned = 0;
+        for (const auto& inst : block) {
+            if (inst.GetOpcode() != IR::Opcode::A32GetRegister) {
+                continue;
+            }
+            const size_t reg = static_cast<size_t>(inst.GetArg(0).GetA32RegRef());
+            if (reg < PINNED_GUEST_GPR_COUNT && !(cleaned >> reg & 1)) {
+                cleaned |= 1u << reg;
+                const oaknut::WReg Wreg{PINNED_GUEST_GPR[reg]};
+                code.MOV(Wreg, Wreg);
+            }
+        }
     }
 
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
@@ -319,6 +337,15 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const 
         reg_alloc.GuestFlagsToHost();
     }
 
+    if (conf.tagged_registers) {
+        // What comes next finds the stack pointer as a host address
+        const oaknut::XReg Xsp{PINNED_GUEST_GPR[13]};
+        code.ADD(Xsp, Xfastmem, Xsp.toW(), oaknut::AddSubExt::UXTW);
+    }
+    if (conf.direct_bases) {
+        EmitDirectBases(code);
+    }
+
     EmitAddCycles(code, ctx, block.CycleCount());
     conf.emit_terminal(code, ctx);
     code.BRK(0);
@@ -357,7 +384,7 @@ void EmitRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, LinkTarget li
 }
 
 void EmitBlockLinkRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, const IR::LocationDescriptor& descriptor, BlockRelocationType type) {
-    ctx.ebi.block_relocations[descriptor].emplace_back(BlockRelocation{code.xptr<CodePtr>() - ctx.ebi.entry_point, type});
+    ctx.ebi.block_relocations.Add(descriptor, BlockRelocation{static_cast<s32>(code.xptr<CodePtr>() - ctx.ebi.entry_point), type});
     switch (type) {
     case BlockRelocationType::Branch:
         code.NOP();

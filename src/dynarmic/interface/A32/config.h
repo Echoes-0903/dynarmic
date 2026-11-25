@@ -26,6 +26,7 @@ namespace A32 {
 using VAddr = std::uint32_t;
 
 class Coprocessor;
+class TranslatedAhead;
 
 enum class Exception {
     /// An UndefinedFault occured due to executing instruction with an unallocated encoding
@@ -111,6 +112,20 @@ struct UserCallbacks : public TranslateCallbacks {
 
     virtual void InstructionSynchronizationBarrierRaised() {}
 
+    /// Whether MemoryReadCode gives these words, from a multiple of four on
+    virtual bool MemoryHoldsCode(VAddr vaddr, const std::uint32_t* words, std::size_t count) {
+        for (std::size_t i = 0; i < count; i++) {
+            if (MemoryReadCode(static_cast<VAddr>(vaddr + 4 * i)) != words[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Code was translated directly (see UserConfig::translate_directly) because it was asked for
+    /// and there was no translation made ahead. The location is as Jit::BlockLocation has it.
+    virtual void TranslatedOnDemand(std::uint64_t /*location*/) {}
+
     // Timing-related callbacks
     // ticks ticks have passed
     virtual void AddTicks(std::uint64_t ticks) = 0;
@@ -193,6 +208,23 @@ struct UserConfig {
     /// is served by the callbacks and costs a few microseconds; the look into the page table
     /// costs every later run of the access.
     std::uint32_t fastmem_faults_before_recompile = 8;
+
+    /// The same for code that is translated directly (see translate_directly): how often within a
+    /// second before an access is made with a look at page_access. A fault costs some
+    /// microseconds, and the look costs every run of the access a little: one that is run a
+    /// hundred thousand times for each time it faults is to be left as it is, however often it
+    /// has faulted in all.
+    std::uint32_t direct_faults_before_check = 16;
+
+    /// For each page of 4 KiB at fastmem_pointer what an access there may do: bit 0 read, bit 1
+    /// write. With this, an access of directly translated code that has faulted that often looks
+    /// here before it is made. Without, it goes on faulting.
+    const std::uint8_t* page_access = nullptr;
+
+    /// How many bytes before the 4 GB at fastmem_pointer, and after them, are sure to fault
+    /// too: the reach of code that moves host addresses instead of guest addresses, see
+    /// translate_directly.
+    std::uint64_t fastmem_guard_size = 0;
 
     /// Determines if we should use the above fastmem_pointer for exclusive reads and
     /// writes. On x64, dynarmic currently relies on x64 cmpxchg semantics which may not
@@ -309,6 +341,24 @@ struct UserConfig {
     /// it would have without this: the page behind the 4 GiB at fastmem_pointer must be
     /// inaccessible, like whatever of those 4 GiB the guest has no memory at.
     bool share_host_addresses = false;
+
+    /// ARM code is translated straight into host code, without the intermediate
+    /// representation, a group of basic blocks at a time; only what there is no such
+    /// translation of goes the long way (see Direct::Translator in the arm64 backend, the only
+    /// one that has this). It needs the guest's state where the settings above put it
+    /// (pin_guest_registers, guest_flags_in_host_flags, fp_status_in_host,
+    /// pin_guest_fp_registers, look_up_blocks_in_place) and fastmem_pointer at a multiple of
+    /// 4 GiB with fastmem_guard_size of at least 1 MiB; without those it has no effect.
+    bool translate_directly = false;
+
+    /// Whether that code jumps to an address in a register by a table of code by address, which is
+    /// 16 GiB of the host's address space, if there is room for it: what it does without is for
+    /// a host where there is not, and for testing.
+    bool tables_of_code_by_address = true;
+
+    /// Where the code the above translates is looked for first, and put when it was not there:
+    /// see translated_ahead.h. It has to outlive the JIT.
+    TranslatedAhead* translated_ahead = nullptr;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;

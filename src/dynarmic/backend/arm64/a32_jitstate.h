@@ -31,6 +31,10 @@ struct A32JitState {
 
     u32 exclusive_state = 0;
 
+    /// Where the words are that a program reads with MRC p15, 0, Rt, c13, c0, OP2, by OP2: the
+    /// same place in the state for every emulated core, for code that is the same for all of them
+    std::array<const u32*, 8> thread_words{};
+
     u32 Cpsr() const;
     void SetCpsr(u32 cpsr);
 

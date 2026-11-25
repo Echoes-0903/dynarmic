@@ -333,8 +333,8 @@ public:
 
     // The guest's floating point registers S0 to S15 in host registers (A32,
     // pin_guest_fp_registers): the same as for r0 to r14 above.
-    void PinGuestFpRegisters(size_t ext_regs_offset);
-    bool PinsGuestFpRegister(size_t s_index) const { return pins_guest_fp_registers && s_index < PINNED_GUEST_FPR_COUNT; }
+    void PinGuestFpRegisters(size_t ext_regs_offset, size_t count);
+    bool PinsGuestFpRegister(size_t s_index) const { return pins_guest_fp_registers && s_index < pinned_guest_fp_count; }
     void DefineAsGuestFpRegister(IR::Inst* inst, size_t s_index);
     void WriteGuestFpRegister(size_t s_index, Argument& value);
     /// Before code that writes a pinned floating point register itself
@@ -443,6 +443,7 @@ private:
 
     bool pins_guest_fp_registers = false;
     size_t guest_ext_regs_offset = 0;
+    size_t pinned_guest_fp_count = 0;
     bool reload_guest_fp_registers = false;
     tsl::robin_map<const IR::Inst*, GuestWritePlan> guest_fp_write_plans;
 

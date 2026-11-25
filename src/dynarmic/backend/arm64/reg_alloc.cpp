@@ -167,10 +167,10 @@ void RegAlloc::PrepareForCall(std::optional<Argument::copyable_reference> arg0, 
 
     if (pins_guest_fp_registers) {
         // As for the core registers below
-        for (size_t s = 0; s < PINNED_GUEST_FPR_COUNT; s++) {
-            SpillFpr(PINNED_GUEST_FPR_FIRST + static_cast<int>(s));
+        for (size_t s = 0; s < pinned_guest_fp_count; s++) {
+            SpillFpr(PinnedGuestFpr(s));
         }
-        EmitStoreGuestFpRegisters(code, guest_ext_regs_offset);
+        EmitStoreGuestFpRegisters(code, guest_ext_regs_offset, pinned_guest_fp_count);
         reload_guest_fp_registers = true;
     }
 
@@ -450,7 +450,7 @@ void RegAlloc::FinishInstruction() {
         reload_guest_registers = false;
     }
     if (reload_guest_fp_registers) {
-        EmitLoadGuestFpRegisters(code, guest_ext_regs_offset);
+        EmitLoadGuestFpRegisters(code, guest_ext_regs_offset, pinned_guest_fp_count);
         reload_guest_fp_registers = false;
     }
     if (reload_guest_flags) {
@@ -516,7 +516,8 @@ bool IsOneFpInstruction(IR::Opcode op) {
 
 }  // namespace
 
-void RegAlloc::PinGuestFpRegisters(size_t ext_regs_offset) {
+void RegAlloc::PinGuestFpRegisters(size_t ext_regs_offset, size_t count) {
+    pinned_guest_fp_count = count;
     pins_guest_fp_registers = true;
     guest_ext_regs_offset = ext_regs_offset;
 }
@@ -526,14 +527,14 @@ void RegAlloc::DefineAsGuestFpRegister(IR::Inst* inst, size_t s_index) {
     defined_insts.insert(inst);
 
     ASSERT(!ValueLocation(inst));
-    HostLocInfo& info = fprs[PINNED_GUEST_FPR_FIRST + s_index];
+    HostLocInfo& info = fprs[static_cast<size_t>(PinnedGuestFpr(s_index))];
     info.values.push_back(inst);
     info.expected_uses += inst->UseCount();
 }
 
 void RegAlloc::WriteGuestFpRegister(size_t s_index, Argument& value) {
     ASSERT(PinsGuestFpRegister(s_index));
-    const int host = PINNED_GUEST_FPR_FIRST + static_cast<int>(s_index);
+    const int host = PinnedGuestFpr(s_index);
     const oaknut::SReg Shost{host};
 
     if (value.IsImmediate()) {
@@ -565,7 +566,7 @@ void RegAlloc::WriteGuestFpRegister(size_t s_index, Argument& value) {
 }
 
 void RegAlloc::MoveOutOfGuestFpRegister(size_t s_index) {
-    const int host_index = PINNED_GUEST_FPR_FIRST + static_cast<int>(s_index);
+    const int host_index = PinnedGuestFpr(s_index);
     HostLocInfo& info = fprs[host_index];
     if (info.values.empty()) {
         return;
@@ -587,7 +588,7 @@ void RegAlloc::PlanGuestFpRegisterWrites(IR::Block& block) {
         const A32::ExtReg reg = iter->GetArg(0).GetA32ExtRegRef();
         const size_t s_index = static_cast<size_t>(reg) - static_cast<size_t>(A32::ExtReg::S0);
         const IR::Value written = iter->GetArg(1);
-        if (s_index >= PINNED_GUEST_FPR_COUNT || written.IsImmediate()) {
+        if (s_index >= pinned_guest_fp_count || written.IsImmediate()) {
             continue;
         }
         const IR::Inst* maker = written.GetInst();
@@ -619,7 +620,7 @@ void RegAlloc::PlanGuestFpRegisterWrites(IR::Block& block) {
             }
         }
         if (found) {
-            guest_fp_write_plans.emplace(maker, GuestWritePlan{PINNED_GUEST_FPR_FIRST + static_cast<int>(s_index), IsOneFpInstruction(maker->GetOpcode())});
+            guest_fp_write_plans.emplace(maker, GuestWritePlan{PinnedGuestFpr(s_index), IsOneFpInstruction(maker->GetOpcode())});
         }
     }
 }
@@ -634,7 +635,7 @@ int RegAlloc::DefineInGuestFpRegister(IR::Inst* inst) {
     if (info.realized || info.locked || info.uses_this_inst != 0) {
         return -1;
     }
-    MoveOutOfGuestFpRegister(static_cast<size_t>(host - PINNED_GUEST_FPR_FIRST));
+    MoveOutOfGuestFpRegister(GuestOfPinnedFpr(host));
     defined_insts.insert(inst);
     info.SetupLocation(inst);
     // Nothing holds on to it the way a register asked for is held on to
@@ -654,7 +655,7 @@ int RegAlloc::TakeGuestFpRegisterFor(const IR::Inst* value) {
     }
 
     if (info.uses_this_inst == 0 && info.locked == 0) {
-        MoveOutOfGuestFpRegister(static_cast<size_t>(host - PINNED_GUEST_FPR_FIRST));
+        MoveOutOfGuestFpRegister(GuestOfPinnedFpr(host));
         info.SetupLocation(value);
         return host;
     }

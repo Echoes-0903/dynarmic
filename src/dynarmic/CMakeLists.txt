@@ -180,6 +180,7 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
         interface/A32/coprocessor.h
         interface/A32/coprocessor_util.h
         interface/A32/disassembler.h
+        interface/A32/translated_ahead.h
         ir/opt/a32_constant_memory_reads_pass.cpp
         ir/opt/a32_get_set_elimination_pass.cpp
         ir/opt/a32_share_host_addresses_pass.cpp
@@ -372,6 +373,10 @@ if ("arm64" IN_LIST ARCHITECTURE)
         backend/arm64/emit_arm64_vector_floating_point.cpp
         backend/arm64/emit_arm64_vector_saturation.cpp
         backend/arm64/emit_context.h
+        backend/arm64/entry_table.cpp
+        backend/arm64/entry_table.h
+        backend/arm64/run_watchdog.cpp
+        backend/arm64/run_watchdog.h
         backend/arm64/exclusive_monitor.cpp
         backend/arm64/fastmem.h
         backend/arm64/fpsr_manager.cpp
@@ -390,6 +395,14 @@ if ("arm64" IN_LIST ARCHITECTURE)
             backend/arm64/a32_address_space.cpp
             backend/arm64/a32_address_space.h
             backend/arm64/a32_core.h
+            backend/arm64/a32_direct_assembler.h
+            backend/arm64/a32_direct_decode.cpp
+            backend/arm64/a32_direct_decode.h
+            backend/arm64/a32_direct_statistics.h
+            backend/arm64/a32_direct_translator.cpp
+            backend/arm64/a32_direct_translator.h
+            backend/arm64/a32_translated_ahead.cpp
+            backend/arm64/a32_translated_ahead.h
             backend/arm64/a32_interface.cpp
         )
     endif()
