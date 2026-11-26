@@ -30,7 +30,7 @@ namespace {
 /// What code looks like depends on these
 auto Shape(const TranslatorConfig& c) {
     return std::make_tuple(c.arch_version, c.always_little_endian, c.hook_hint_instructions, c.fold_read_only_loads, c.count_cycles, c.link_blocks,
-                           c.guard_size, c.pinned_fp_registers, c.most_instructions, c.entry_table, c.fixed_bases, c.literal_return_addresses, c.unlooked_returns,
+                           c.guard_size, c.pinned_fp_registers, c.most_instructions, c.entry_table, c.fixed_bases, c.cold_apart, c.host_returns, c.literal_return_addresses, c.literal_constants, c.literal_addresses, c.unlooked_returns,
                            c.merge_time, c.pair_accesses, c.lazy_flags, c.thread_words,
                            c.state_pc_offset, c.state_upper_offset, c.state_ext_regs_offset, c.state_fpsr_nzcv_offset, c.stack_dispatch_table_offset, c.state_thread_words_offset);
 }

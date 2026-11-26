@@ -20,11 +20,9 @@ constexpr int HOST_STATE = 28;
 constexpr int HOST_TICKS = 26;
 constexpr int HOST_FASTMEM = 25;
 constexpr int HOST_ENTRY_TABLE = 24;
-/// The program's flags as they were, of which C and V still hold (as in NZCV), see lazy_flags
-constexpr int HOST_CARRY = 27;
+constexpr int HOST_CARRY = FLAGS_ASIDE;
 constexpr int HOST_SP = 31;
-/// Where the address goes that an instruction jumps to and that is in no register of the guest
-constexpr int HOST_TARGET = 2;
+constexpr int HOST_TARGET = JUMP_TARGET;
 // Scratch. T3 only where no access to memory comes in between: it is where such code goes on by
 // that has faulted.
 constexpr int T0 = 16, T1 = 17, T2 = 2, T3 = 30, T4 = ACCESS_BASE_SCRATCH;
@@ -37,6 +35,11 @@ constexpr u32 NOP = 0xD503201F;
 
 constexpr u16 RegBit(u8 reg) {
     return static_cast<u16>(1u << reg);
+}
+
+/// CS, CC, VS, VC
+constexpr bool IsBranchOnOneOfCV(const Inst& inst) {
+    return inst.op == Op::B && (inst.cond >> 1 == 1 || inst.cond >> 1 == 3);
 }
 
 constexpr bool IsCompare(const Inst& inst) {
@@ -372,6 +375,16 @@ int Translator::FixedBase(const Inst& inst) const {
     return -1;
 }
 
+/// Whether the access is at a register times the size of it, or at a register: that is taken as
+/// a signed number of elements then
+bool Translator::IsIndexOfElements(const Inst& inst) const {
+    if (inst.has_imm || inst.shift != Shift::LSL || !inst.add || inst.rm == 15) {
+        return false;
+    }
+    return inst.shift_amount == 0 ? config.guard_size >= u64{1} << 31
+                                  : inst.shift_amount == inst.size && config.guard_size >= u64{1} << (31 + inst.size);
+}
+
 /// Whether the access is made through the base register as a host address, whatever the
 /// register held before
 bool Translator::AccessTagsBase(const Inst& inst) const {
@@ -388,15 +401,7 @@ bool Translator::AccessTagsBase(const Inst& inst) const {
         if (inst.has_imm) {
             return inst.imm != 0 && FixedBase(inst) < 0;
         }
-        if (inst.writeback) {
-            return false;
-        }
-        if (inst.shift != Shift::LSL || !inst.add) {
-            return false;
-        }
-        // The index is taken as a signed number of elements
-        return inst.shift_amount == 0 ? config.guard_size >= u64{1} << 31
-                                      : inst.shift_amount == inst.size && config.guard_size >= u64{1} << (31 + inst.size);
+        return !inst.writeback && IsIndexOfElements(inst);
     case Op::LoadDual:
     case Op::StoreDual:
         return inst.has_imm && inst.rn != 15;
@@ -452,6 +457,7 @@ void Translator::FindTagInfos() {
         info.written = inst.WrittenRegisters();
         info.tags_base = AccessTagsBase(inst);
         info.uses_tag = AccessUsesTag(inst);
+        info.makes_address = false;
         switch (inst.op) {
         case Op::Load:
         case Op::Store:
@@ -518,6 +524,9 @@ void Translator::Transfer(const Inst& inst, Tags& t, bool carried_out) const {
             }
         }
     }
+    if (info.makes_address) {
+        t.displacement[inst.rd] = 0;
+    }
     t.displacement[13] = 0;
 
     if (in_doubt) {
@@ -567,6 +576,20 @@ void Translator::FindTags() {
             if (wanted != block.wanted_in) {
                 block.wanted_in = wanted;
                 changed = true;
+            }
+        }
+    }
+
+    // Which constants are used as addresses
+    if (config.literal_addresses) {
+        for (const Block& block : blocks) {
+            u16 wanted = block.wanted_out;
+            for (size_t i = block.last; i-- > block.first;) {
+                const Inst& inst = insts[i];
+                if (inst.op == Op::Load && inst.rn == 15 && inst.rd < 13 && (wanted & RegBit(inst.rd)) != 0 && !inst.IsConditional() && LoadsConstant(inst)) {
+                    tag_infos[i].makes_address = true;
+                }
+                wanted = WantedBefore(inst, wanted);
             }
         }
     }
@@ -715,22 +738,52 @@ void Translator::FindPairs() {
 // What the blocks cost in time
 // ------------------------------------------------------------------------------------------
 
-/// The time a block takes is taken off the count where it ends. Where the blocks that can come
-/// after a block are entered from nowhere else, what all of them take can be taken off with it,
-/// and the one of them that takes the least has nothing left to take off: the sum along every
-/// way through the region is what it was. Not where other code comes in, nor at the head of a
-/// loop (some block on the way round has to take something off), nor behind a block that looks
-/// at the time or leaves the region, where the count has to be what has been run.
+/// The time a block takes is taken off the count where it ends. What a block that comes after it
+/// takes can be taken off with it, and that one has nothing left to take off: the sum along every
+/// way through the region is what it was. All the blocks that can come after it then begin with the
+/// same already paid, whichever they are (those it does not all belong to take off the rest, or
+/// put something back). Where the region is left instead it is put back on the way out, and where
+/// other code comes in it is taken off on the way in.
 void Translator::FindCharges() {
     for (Block& block : blocks) {
         block.prepaid = 0;
-        block.charge = block.ticks;
+        block.charge = static_cast<s32>(block.ticks);
     }
     if (!config.merge_time || !config.count_cycles) {
         return;
     }
 
-    // Blocks that come after the same block are paid for together
+    // How often a block is run, roughly: by which ways it can be come by
+    constexpr u32 LOOP = 8;
+    frequency.assign(blocks.size(), 0);
+    depth.assign(blocks.size(), 1);
+    for (size_t b = 0; b < blocks.size(); b++) {
+        for (const Successor& successor : blocks[b].successors) {
+            if (successor.block >= 0 && successor.block <= static_cast<int>(b)) {
+                for (size_t in_loop = static_cast<size_t>(successor.block); in_loop <= b; in_loop++) {
+                    depth[in_loop] = std::min<u32>(depth[in_loop] * LOOP, LOOP * LOOP * LOOP);
+                }
+            }
+        }
+    }
+    const auto weight = [&](size_t b) { return frequency[b] * static_cast<float>(depth[b]); };
+    for (size_t b = 0; b < blocks.size(); b++) {
+        if (blocks[b].entered_from_outside) {
+            // (After a call: as often as that)
+            frequency[b] += b > 0 && blocks[b - 1].end_pc == blocks[b].pc && !FallsThrough(blocks[b - 1]) ? frequency[b - 1] : 1.0f;
+        }
+        float forward = 0;
+        for (const Successor& successor : blocks[b].successors) {
+            forward += successor.block > static_cast<int>(b) || successor.block < 0 ? 1.0f : 0.0f;
+        }
+        for (const Successor& successor : blocks[b].successors) {
+            if (successor.block > static_cast<int>(b)) {
+                frequency[static_cast<size_t>(successor.block)] += frequency[b] / forward;
+            }
+        }
+    }
+
+    // Blocks that come after the same block are paid for together, all the same before them
     group.resize(blocks.size());
     for (size_t b = 0; b < blocks.size(); b++) {
         group[b] = b;
@@ -742,8 +795,6 @@ void Translator::FindCharges() {
         }
         return b;
     };
-    successor_group.assign(blocks.size(), -1);
-    nothing.assign(blocks.size(), 0);
     for (const Block& block : blocks) {
         int first = -1;
         for (const Successor& successor : block.successors) {
@@ -757,74 +808,85 @@ void Translator::FindCharges() {
             }
         }
     }
-    for (size_t b = 0; b < blocks.size(); b++) {
-        const Block& block = blocks[b];
-        int first = -1;
-        bool settles = false;
-        for (const Successor& successor : block.successors) {
-            if (successor.block < 0) {
-                settles = true;
-            } else {
-                first = successor.block;
-                settles |= successor.block <= static_cast<int>(b);
-            }
-        }
-        if (first >= 0) {
-            successor_group[b] = static_cast<int>(find(static_cast<size_t>(first)));
-            if (settles) {
-                nothing[static_cast<size_t>(successor_group[b])] = 1;
-            }
-        }
-        if (block.entered_from_outside || block.loop_header || (block.num_predecessors == 0)) {
-            nothing[find(b)] = 1;
-        }
-    }
-
+    successor_group.assign(blocks.size(), -1);
     first_member.assign(blocks.size(), -1);
     next_member.assign(blocks.size(), blocks.size());
+    // What it costs to have anything paid before a group: where the program leaves the region
+    // instead it is given back
+    back.assign(blocks.size(), 0);
     for (size_t b = blocks.size(); b-- > 0;) {
         int& first = first_member[find(b)];
         next_member[b] = first >= 0 ? static_cast<size_t>(first) : blocks.size();
         first = static_cast<int>(b);
+        float outside = 0;
+        for (const Successor& successor : blocks[b].successors) {
+            if (successor.block >= 0) {
+                successor_group[b] = static_cast<int>(find(static_cast<size_t>(successor.block)));
+            } else {
+                outside += 0.5f;
+            }
+        }
+        if (successor_group[b] >= 0) {
+            back[static_cast<size_t>(successor_group[b])] += outside * weight(b);
+        }
     }
-    // (Every cycle goes through the head of a loop, whose group has nothing paid before)
+
+    // One member of a group has all of its time paid before it: the one that is come to most, of
+    // those where it is known what comes after. From the end of the code on.
+    constexpr s64 MOST = 1000;
     amount.assign(blocks.size(), -1);
-    under_way.assign(blocks.size(), 0);
-    const auto find_amount = [&](const auto& amount_of, size_t g) -> s64 {
-        if (nothing[g] || under_way[g]) {
-            return 0;
-        }
-        if (amount[g] >= 0) {
-            return amount[g];
-        }
-        under_way[g] = 1;
-        s64 least = -1;
+    constexpr s64 UNKNOWN = -1, UNDER_WAY = -2;
+    const auto consider = [&](const auto& consider, size_t g) -> void {
+        s64 chosen = 0;
+        float best = 0;
+        amount[g] = UNDER_WAY;
         for (size_t member = static_cast<size_t>(first_member[g]); member < blocks.size(); member = next_member[member]) {
-            if (successor_group[member] == static_cast<int>(g)) {
+            const int after = successor_group[member];
+            if (after >= 0 && amount[static_cast<size_t>(after)] == UNKNOWN) {
+                consider(consider, static_cast<size_t>(after));
+            }
+            if (after >= 0 && amount[static_cast<size_t>(after)] == UNDER_WAY) {
+                // (Round a loop)
                 continue;
             }
-            const s64 after = successor_group[member] >= 0 ? amount_of(amount_of, static_cast<size_t>(successor_group[member])) : 0;
-            const s64 whole = static_cast<s64>(blocks[member].ticks) + after;
-            if (least < 0 || whole < least) {
-                least = whole;
+            const s64 whole = static_cast<s64>(blocks[member].ticks) + (after >= 0 ? amount[static_cast<size_t>(after)] : 0);
+            if (whole > MOST) {
+                continue;
+            }
+            float gain = -back[g];
+            for (size_t other = static_cast<size_t>(first_member[g]); other < blocks.size(); other = next_member[other]) {
+                const float outside = !blocks[other].entered_from_outside ? 0.0f : other > 0 && blocks[other - 1].end_pc == blocks[other].pc ? weight(other - 1) : 1.0f;
+                if (other == member) {
+                    gain += weight(other) - std::min(outside, weight(other));
+                } else {
+                    gain -= outside;
+                }
+            }
+            if (gain > best) {
+                best = gain;
+                chosen = whole;
             }
         }
-        under_way[g] = 0;
-        amount[g] = std::max<s64>(least, 0);
-        return amount[g];
+        amount[g] = chosen;
     };
-    const auto amount_of = [&](size_t g) { return find_amount(find_amount, g); };
     for (size_t b = 0; b < blocks.size(); b++) {
-        amount_of(find(b));
+        if (amount[find(b)] == UNKNOWN) {
+            consider(consider, find(b));
+        }
     }
     for (size_t b = 0; b < blocks.size(); b++) {
-        const s64 before = amount_of(find(b));
-        const s64 after = successor_group[b] >= 0 ? amount_of(static_cast<size_t>(successor_group[b])) : 0;
-        const s64 charge = static_cast<s64>(blocks[b].ticks) - before + after;
-        ASSERT(charge >= 0);
+        const s64 before = amount[find(b)];
+        const s64 after = successor_group[b] >= 0 ? amount[static_cast<size_t>(successor_group[b])] : 0;
         blocks[b].prepaid = static_cast<u32>(before);
-        blocks[b].charge = static_cast<u32>(charge);
+        blocks[b].charge = static_cast<s32>(static_cast<s64>(blocks[b].ticks) - before + after);
+        blocks[b].paid_after = static_cast<u32>(after);
     }
+}
+
+/// Whether the code of a block goes on into the one behind it
+bool Translator::FallsThrough(const Block& block) const {
+    const Inst& last = insts[block.last - 1];
+    return !last.IsBranch() || last.IsConditional() || last.op == Op::VmsrFpscr;
 }
 
 // Where C and V are put aside
@@ -844,7 +906,7 @@ bool Translator::FlagsAsideAfter(const Block& block, bool aside) {
     for (size_t i = block.first; i < block.last; i++) {
         const Inst& inst = insts[i];
         const u8 after = live_after[i - block.first];
-        if ((inst.flags_used & FlagsCV) != 0) {
+        if ((inst.flags_used & FlagsCV) != 0 && !IsBranchOnOneOfCV(inst)) {
             aside = false;
         }
         const u8 needed = static_cast<u8>(inst.flags_set & after);
@@ -854,8 +916,8 @@ bool Translator::FlagsAsideAfter(const Block& block, bool aside) {
         if (inst.flags_set == FlagsAll) {
             aside = false;
         } else if ((inst.flags_set & after & FlagC) != 0) {
-            // With a carry of its own: all of them are put together
-            aside = false;
+            // With a carry of its own, that goes aside unless it is as the host has it
+            aside = !inst.IsConditional() && !CarryComesOut(inst, after);
         } else if ((after & ~inst.flags_set) != 0 && !inst.IsConditional()) {
             aside = true;
         } else if ((after & ~inst.flags_set) == 0) {
@@ -930,7 +992,7 @@ void Translator::EmitVmsr(const Inst& inst) {
     code.LogicReg(Assembler::Logic::And, false, T0, rm, T1);
     code.MovImm(T1, static_cast<u32>(location.UniqueHash() >> 32) & MODE_BITS);
     code.LogicReg(Assembler::Logic::Eor, false, T1, T0, T1);
-    mode_stubs.push_back({inst.pc, code.NewLabel()});
+    mode_stubs.push_back({inst.pc, 0, code.NewLabel()});
     code.Cbz(true, T1, mode_stubs.back().label);
     fp_flags_in_host = false;
 }
@@ -964,6 +1026,19 @@ void Translator::EmitReturnAddress(u32 pc) {
     } else {
         code.MovImm(G(14), pc);
     }
+}
+
+void Translator::EmitConstant(int host, u32 value) {
+    if (config.literal_constants && !Assembler::IsOneInstructionImm(value)) {
+        code.LdrLiteralW(host, value);
+    } else {
+        code.MovImm(host, value);
+    }
+}
+
+bool Translator::LoadsConstant(const Inst& inst) const {
+    const u32 address = inst.add ? inst.pc + 8 + inst.imm : inst.pc + 8 - inst.imm;
+    return inst.op == Op::Load && inst.rn == 15 && inst.has_imm && inst.size == 2 && config.fold_read_only_loads && (address & 3) == 0 && config.callbacks->IsReadOnlyMemory(address);
 }
 
 void Translator::EnsureTagged(u8 guest) {
@@ -1021,33 +1096,39 @@ void Translator::WriteD(u8 s_index, int host, int) {
     }
 }
 
-void Translator::EmitTicks(u32 ticks) {
+void Translator::EmitTicks(s32 ticks) {
     if (!config.count_cycles || ticks == 0) {
         return;
     }
-    if (Assembler::IsAddSubImm(ticks)) {
-        code.AddSubImm(true, true, false, HOST_TICKS, HOST_TICKS, ticks);
+    const u32 distance = static_cast<u32>(ticks < 0 ? -ticks : ticks);
+    if (Assembler::IsAddSubImm(distance)) {
+        code.AddSubImm(true, ticks > 0, false, HOST_TICKS, HOST_TICKS, distance);
     } else {
-        code.MovImm(T0, ticks);
-        code.AddSubReg(true, true, false, HOST_TICKS, HOST_TICKS, T0);
+        code.MovImm(T0, distance);
+        code.AddSubReg(true, ticks > 0, false, HOST_TICKS, HOST_TICKS, T0);
     }
 }
 
-Assembler::Label Translator::ExitStub(u32 pc, bool aside) {
+Assembler::Label Translator::ExitStub(u32 pc, bool aside, u32 ticks_back) {
     for (const Stub& stub : stubs) {
-        if (stub.pc == pc && stub.flags_aside == aside) {
+        if (stub.pc == pc && stub.flags_aside == aside && stub.ticks_back == ticks_back) {
             return stub.label;
         }
     }
-    stubs.push_back({pc, aside, code.NewLabel()});
+    stubs.push_back({pc, aside, ticks_back, code.NewLabel()});
     return stubs.back().label;
 }
 
-void Translator::EmitLinkedJump(u32 pc) {
+void Translator::EmitLinkedJump(u32 pc, bool is_call) {
+    is_call &= config.host_returns && config.entry_table;
     if (config.link_blocks) {
-        pending_links.push_back({code.Offset(), pc});
+        pending_links.push_back({code.Offset(), pc, is_call});
     }
-    code.B(ExitStub(pc));
+    if (is_call) {
+        code.Bl(ExitStub(pc));
+    } else {
+        code.B(ExitStub(pc));
+    }
 }
 
 void Translator::EmitJump(const Successor& successor) {
@@ -1087,7 +1168,7 @@ bool Translator::IsReturn(const Inst& inst) {
     }
 }
 
-void Translator::EmitIndirect(int target, bool returns_or_calls) {
+void Translator::EmitIndirect(int target, Jump jump) {
     IndirectStub* stub = nullptr;
     for (IndirectStub& other : indirect_stubs) {
         if (other.target == target) {
@@ -1103,8 +1184,31 @@ void Translator::EmitIndirect(int target, bool returns_or_calls) {
     if (!config.entry_table) {
         code.Tbz(true, target, 0, thumb);
     }
-    if (config.count_cycles && !(config.unlooked_returns && returns_or_calls)) {
+    if (config.count_cycles && !(config.unlooked_returns && jump != Jump::Plain)) {
         code.Tbz(true, HOST_TICKS, 63, miss);
+    }
+    if (config.entry_table && config.host_returns) {
+        // As long as there is no code of the guest's where it goes, the code that is there instead
+        // (JumpTarget) has to find out which register the target is in. It knows it by which of
+        // these it was come by: that is in X30, or looked at by X30.
+        if (jump == Jump::Call) {
+            code.MemRegister(true, 2, false, false, T3, HOST_ENTRY_TABLE, target, HUXTW, true);
+            code.Blr(T3);
+            return;
+        }
+        const bool by_link_register = jump == Jump::Return && target == G(14);
+        if (!by_link_register && target != HOST_TARGET) {
+            code.Mov(HOST_TARGET, target);
+            target = HOST_TARGET;
+        }
+        const int entry = by_link_register ? T3 : T0;
+        code.MemRegister(true, 2, false, false, entry, HOST_ENTRY_TABLE, target, HUXTW, true);
+        if (jump == Jump::Return) {
+            code.Ret(entry);
+        } else {
+            code.Br(entry);
+        }
+        return;
     }
     if (config.entry_table) {
         // (Noting where it came from, for the code that is there as long as there is none of
@@ -1338,6 +1442,63 @@ void Translator::EmitLogic(Assembler::Logic op, bool invert, int rd, int rn, con
 // Emission: data processing
 // ------------------------------------------------------------------------------------------
 
+int Translator::ShifterCarry(const Inst& inst, u32& bit) const {
+    if (inst.has_imm) {
+        return inst.imm_carry;
+    }
+    switch (inst.shift) {
+    case Shift::LSL:
+        bit = 32u - inst.shift_amount;
+        break;
+    case Shift::LSR:
+    case Shift::ASR:
+    case Shift::ROR:
+        bit = inst.shift_amount - 1u;
+        break;
+    case Shift::RRX:
+        bit = 0;
+        break;
+    }
+    return inst.rm == 15 ? static_cast<int>(((inst.pc + 8) >> bit) & 1) : -1;
+}
+
+bool Translator::IsMoveShiftedLeft(const Inst& inst) {
+    return inst.op == Op::DataProc && inst.sub == MOV && !inst.has_imm && !inst.shift_by_register && inst.rm != 15 && inst.shift == Shift::LSL && inst.shift_amount != 0;
+}
+
+bool Translator::CarryComesOut(const Inst& inst, u8 live_after) {
+    const u8 preserved = static_cast<u8>(live_after & ~inst.flags_set);
+    return preserved == 0 && (IsMoveShiftedLeft(inst) || (inst.has_imm && inst.imm_carry == 0));
+}
+
+/// The carry of a logic operation goes where the program's C and V are kept while the host's are
+/// something else, and V with it if that is to be preserved
+void Translator::PutCarryAside(const Inst& inst, u8 preserved) {
+    u32 bit = 0;
+    const int known = ShifterCarry(inst, bit);
+    if ((preserved & FlagV) != 0) {
+        PutFlagsAside();
+        if (known == 0) {
+            code.LogicImm(Assembler::Logic::And, HOST_CARRY, HOST_CARRY, *Assembler::BitImm(0xDFFFFFFF));
+        } else if (known == 1) {
+            code.LogicImm(Assembler::Logic::Orr, HOST_CARRY, HOST_CARRY, *Assembler::BitImm(0x20000000));
+        } else {
+            code.Ubfx(T3, G(inst.rm), bit, 1);
+            code.Bfi(false, HOST_CARRY, T3, 29, 1);
+        }
+        return;
+    }
+    if (known >= 0) {
+        code.MovImm(HOST_CARRY, known == 1 ? 0x20000000 : 0);
+    } else if (bit == 29) {
+        code.Mov(HOST_CARRY, G(inst.rm));
+    } else {
+        code.ShiftImm(HOST_CARRY, G(inst.rm), HROR, (bit + 3) % 32);
+    }
+    flags_aside = true;
+    carry_valid = true;
+}
+
 void Translator::EmitLogicFlags(const Inst& inst, u8 live_after, const std::function<int()>& emit_result) {
     const u8 preserved = static_cast<u8>(live_after & ~inst.flags_set);
     const bool carry_needed = (inst.flags_set & live_after & FlagC) != 0;
@@ -1353,28 +1514,10 @@ void Translator::EmitLogicFlags(const Inst& inst, u8 live_after, const std::func
     FlagsRedefined();
     int known_carry = -1;
     if (carry_needed) {
-        if (inst.has_imm) {
-            known_carry = inst.imm_carry;
-        } else {
-            u32 bit = 0;
-            switch (inst.shift) {
-            case Shift::LSL:
-                bit = 32u - inst.shift_amount;
-                break;
-            case Shift::LSR:
-            case Shift::ASR:
-            case Shift::ROR:
-                bit = inst.shift_amount - 1u;
-                break;
-            case Shift::RRX:
-                bit = 0;
-                break;
-            }
-            if (inst.rm == 15) {
-                known_carry = static_cast<int>(((inst.pc + 8) >> bit) & 1);
-            } else {
-                code.Ubfx(T3, G(inst.rm), bit, 1);
-            }
+        u32 bit = 0;
+        known_carry = ShifterCarry(inst, bit);
+        if (known_carry < 0) {
+            code.Ubfx(T3, G(inst.rm), bit, 1);
         }
     }
     const int result = emit_result();
@@ -1553,29 +1696,28 @@ void Translator::EmitDataProcessing(const Inst& inst, u8 live_after) {
 
     const u8 preserved = static_cast<u8>(live_after & ~inst.flags_set);
     const bool carry_needed = (needed & FlagC) != 0;
-    if (preserved != 0 && !LeavesFlagsAside(inst, live_after)) {
+    const bool carry_aside = carry_needed && !CarryComesOut(inst, live_after);
+    if (carry_aside ? !config.lazy_flags || in_conditional_run : preserved != 0 && !LeavesFlagsAside(inst, live_after)) {
         EmitLogicFlags(inst, live_after, emit_result);
         return;
     }
-    if (preserved != 0) {
+    if (carry_aside) {
+        PutCarryAside(inst, preserved);
+    } else if (preserved != 0) {
         PutFlagsAside();
     } else {
         FlagsRedefined();
     }
     const bool plain_shift = !inst.has_imm && !inst.shift_by_register && inst.rm != 15 && (inst.shift == Shift::LSL || ((inst.shift == Shift::LSR || inst.shift == Shift::ASR) && inst.shift_amount < 32));
-    if (carry_needed) {
-        if (inst.sub == MOV && plain_shift && inst.shift == Shift::LSL && inst.shift_amount != 0) {
-            // The last bit shifted out is the carry of the addition
-            int rm = G(inst.rm);
-            if (inst.shift_amount > 1) {
-                code.ShiftImm(T0, rm, HLSL, inst.shift_amount - 1u);
-                rm = T0;
-            }
-            code.AddSubReg(false, false, true, rd, rm, rm);
-            fp_flags_in_host = false;
-            return;
+    if (carry_needed && !carry_aside && IsMoveShiftedLeft(inst)) {
+        // The last bit shifted out is the carry of the addition
+        int rm = G(inst.rm);
+        if (inst.shift_amount > 1) {
+            code.ShiftImm(T0, rm, HLSL, inst.shift_amount - 1u);
+            rm = T0;
         }
-        EmitLogicFlags(inst, live_after, emit_result);
+        code.AddSubReg(false, false, true, rd, rm, rm);
+        fp_flags_in_host = false;
         return;
     }
 
@@ -1823,12 +1965,23 @@ void Translator::EmitLoadStore(const Inst& inst) {
         const u32 pc = inst.pc + 8;
         if (inst.has_imm) {
             const u32 address = inst.add ? pc + inst.imm : pc - inst.imm;
-            if (load && size == 2 && config.fold_read_only_loads && (address & 3) == 0 && config.callbacks->IsReadOnlyMemory(address)) {
-                code.MovImm(rt, config.callbacks->MemoryRead32(address));
+            const bool makes_address = TagInfoOf(inst).makes_address;
+            if (makes_address || LoadsConstant(inst)) {
+                const u32 value = config.callbacks->MemoryRead32(address);
+                if (makes_address) {
+                    code.LdrLiteralAddress(rt, value);
+                } else {
+                    EmitConstant(rt, value);
+                }
                 NoteReadOnlyWord(address);
                 return;
             }
             code.MovImm(T0, address);
+        } else if (config.literal_addresses && IsIndexOfElements(inst)) {
+            code.LdrLiteralAddress(T1, pc);
+            EmitCheck(load, T1, 0, G(inst.rm), inst.shift_amount);
+            code.MemRegister(load, size, sign, false, rt, T1, G(inst.rm), HSXTW, inst.shift_amount != 0);
+            return;
         } else {
             const Operand operand = GetOperand(inst, true, false, T0);
             code.MovImm(T1, pc);
@@ -2602,13 +2755,14 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
             if (NeedsCarryAt(outside)) {
                 BringFlagsBack();
             }
+            EmitTicks(-static_cast<s32>(block.paid_after));
             EmitLinkedJump(block.end_pc);
         }
     };
     // Where C and V have to be what the program has in them on the way to a block that looks at
     // them, or to a condition that does, they are brought back here for all the ways
     if (flags_aside) {
-        bool back = terminator && (FlagsOfCondition(terminator->cond) & FlagsCV) != 0;
+        bool back = terminator && (FlagsOfCondition(terminator->cond) & FlagsCV) != 0 && !IsBranchOnOneOfCV(*terminator);
         for (const Successor& successor : block.successors) {
             if (successor.block >= 0) {
                 back |= NeedsCarryAt(successor) && !blocks[static_cast<size_t>(successor.block)].flags_aside_in;
@@ -2634,7 +2788,7 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
         const bool backward = inst.target <= inst.pc;
         if (!inst.IsConditional()) {
             if (backward && config.count_cycles) {
-                code.Tbz(true, HOST_TICKS, 63, ExitStub(inst.target, flags_aside));
+                code.Tbz(true, HOST_TICKS, 63, ExitStub(inst.target, flags_aside, block.paid_after));
             }
             if (taken.block >= 0 && static_cast<size_t>(taken.block) == index + 1) {
                 return;
@@ -2648,14 +2802,14 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
         if (backward && config.count_cycles) {
             // Looked at before the branch, on both ways: the program is left at the branch (or
             // at the comparison that is made with it) and comes back to it
-            code.Tbz(true, HOST_TICKS, 63, ExitStub(compare ? compare->pc : inst.pc, flags_aside));
+            code.Tbz(true, HOST_TICKS, 63, ExitStub(compare ? compare->pc : inst.pc, flags_aside, block.paid_after));
         }
         Assembler::Label to;
         if (taken.block >= 0) {
             to = blocks[static_cast<size_t>(taken.block)].label;
         } else {
             to = code.NewLabel();
-            far_jumps.push_back({inst.target, flags_aside && NeedsCarryAt(taken), to});
+            far_jumps.push_back({inst.target, flags_aside && NeedsCarryAt(taken), block.paid_after, to});
         }
         if (compare) {
             const int rn = G(compare->rn);
@@ -2676,6 +2830,8 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
             } else {
                 code.Tbz(inst.cond == 1, rn, static_cast<u32>(std::countr_zero(compare->imm)), to);
             }
+        } else if (flags_aside && IsBranchOnOneOfCV(inst)) {
+            code.Tbz((inst.cond & 1) == 0, HOST_CARRY, inst.cond <= 3 ? 29 : 28, to);
         } else {
             code.BCond(inst.cond, to);
         }
@@ -2687,6 +2843,7 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
     const Tags before = tags;
     if (inst.IsConditional()) {
         code.BCond(inst.cond ^ 1, next);
+        EmitTicks(-static_cast<s32>(block.paid_after));
     }
     const bool aside = flags_aside;
     if (NeedsCarryAt(block.successors.front())) {
@@ -2695,17 +2852,18 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
     switch (inst.op) {
     case Op::VmsrFpscr:
         EmitVmsr(inst);
+        mode_stubs.back().ticks_back = block.paid_after;
         go_on();
         return;
     case Op::Bl:
         EmitReturnAddress(inst.pc + 4);
-        if (inst.target <= inst.pc && config.count_cycles) {
+        if (inst.target <= inst.pc && config.count_cycles && !(config.unlooked_returns && !block_at.Find(inst.target))) {
             code.Tbz(true, HOST_TICKS, 63, ExitStub(inst.target));
         }
-        EmitLinkedJump(inst.target);
+        EmitLinkedJump(inst.target, true);
         break;
     case Op::Bx:
-        EmitIndirect(G(inst.rm), IsReturn(inst));
+        EmitIndirect(G(inst.rm), IsReturn(inst) ? Jump::Return : Jump::Plain);
         break;
     case Op::BlxReg: {
         int target = G(inst.rm);
@@ -2714,18 +2872,18 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
             target = HOST_TARGET;
         }
         EmitReturnAddress(inst.pc + 4);
-        EmitIndirect(target, true);
+        EmitIndirect(target, Jump::Call);
         break;
     }
     case Op::DataProc:
     case Op::Load:
     case Op::LoadMulti:
         if (inst.op == Op::DataProc && inst.sub == MOV && !inst.has_imm && inst.shift == Shift::LSL && inst.shift_amount == 0 && inst.rm != 15) {
-            EmitIndirect(G(inst.rm), IsReturn(inst));
+            EmitIndirect(G(inst.rm), IsReturn(inst) ? Jump::Return : Jump::Plain);
             break;
         }
         EmitInstruction(inst, FlagsAll);
-        EmitIndirect(HOST_TARGET, IsReturn(inst));
+        EmitIndirect(HOST_TARGET, IsReturn(inst) ? Jump::Return : Jump::Plain);
         break;
     default:
         UNREACHABLE();
@@ -2739,6 +2897,14 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
 }
 
 void Translator::EmitBlock(Block& block) {
+    const size_t index = static_cast<size_t>(&block - blocks.data());
+    block.entry_offset = -1;
+    if (block.entered_from_outside && block.prepaid != 0 && (index == 0 || blocks[index - 1].end_pc != block.pc || !FallsThrough(blocks[index - 1]))) {
+        ASSERT(block.in == NoTags() && !block.flags_aside_in);
+        region.instruction_offsets.emplace_back(code.Offset(), block.pc);
+        block.entry_offset = static_cast<s32>(code.Offset());
+        EmitTicks(static_cast<s32>(block.prepaid));
+    }
     code.Bind(block.label);
     tags = block.in;
     fp_flags_in_host = false;
@@ -2800,11 +2966,16 @@ void Translator::Emit() {
     }
 
     region.instruction_offsets.emplace_back(code.Offset(), 2);
+    if (config.cold_apart) {
+        code.MakeIslands();
+        code.cold_start = code.words.size();
+    }
     for (size_t i = 0; i < far_jumps.size(); i++) {
         code.Bind(far_jumps[i].label);
         if (far_jumps[i].flags_aside) {
             EmitFlagsBack();
         }
+        EmitTicks(-static_cast<s32>(far_jumps[i].ticks_back));
         EmitLinkedJump(far_jumps[i].pc);
     }
 
@@ -2812,8 +2983,12 @@ void Translator::Emit() {
     for (const IndirectStub& stub : indirect_stubs) {
         code.Bind(stub.miss);
         if (config.entry_table) {
-            // The time is up, and where the program goes may be Thumb code
-            code.Tbz(true, stub.target, 0, stub.thumb);
+            // The time is up
+            if (stub.target != HOST_TARGET) {
+                code.Mov(HOST_TARGET, stub.target);
+            }
+            EmitRelocation(LinkTarget::DirectExitToTarget);
+            continue;
         }
         code.LogicImm(Assembler::Logic::And, T0, stub.target, *Assembler::BitImm(0xFFFFFFFC));
         code.StrW(T0, HOST_STATE, static_cast<u32>(config.state_pc_offset));
@@ -2834,6 +3009,7 @@ void Translator::Emit() {
     // (The new mode is in T0)
     for (const ModeStub& stub : mode_stubs) {
         code.Bind(stub.label);
+        EmitTicks(-static_cast<s32>(stub.ticks_back));
         code.MsrFpcr(T0);
         if (const u32 low = upper & 0xFFFF; low != 0) {
             code.MovImm(T1, low);
@@ -2850,13 +3026,16 @@ void Translator::Emit() {
     // The entries
     const auto descriptor = [&](u32 pc) { return IR::LocationDescriptor{location.SetPC(pc).UniqueHash()}; };
     const auto entry_of = [&](const Block& block) -> s32 {
+        if (block.entry_offset >= 0) {
+            return block.entry_offset;
+        }
         if (block.in == NoTags() && block.prepaid == 0 && !block.flags_aside_in) {
             return static_cast<s32>(code.OffsetOf(block.label));
         }
         bool any = false;
         const u32 thunk = code.Offset();
         if (block.prepaid != 0) {
-            EmitTicks(block.prepaid);
+            EmitTicks(static_cast<s32>(block.prepaid));
             any = true;
         }
         if (block.flags_aside_in) {
@@ -2886,15 +3065,12 @@ void Translator::Emit() {
     // Where the program is left, and where a jump goes while there is no code at its target
     for (size_t i = 0; i < stubs.size(); i++) {
         code.Bind(stubs[i].label);
-        if (stubs[i].flags_aside) {
-            EmitFlagsBack();
-        }
+        EmitTicks(-static_cast<s32>(stubs[i].ticks_back));
         code.MovImm(T0, stubs[i].pc);
-        code.StrW(T0, HOST_STATE, static_cast<u32>(config.state_pc_offset));
-        EmitRelocation(LinkTarget::ReturnToDispatcher);
+        EmitRelocation(stubs[i].flags_aside ? LinkTarget::DirectExitFlagsAside : LinkTarget::DirectExit);
     }
     for (const PendingLink& link : pending_links) {
-        region.links.Add(descriptor(link.pc), BlockRelocation{static_cast<s32>(link.offset), BlockRelocationType::BranchElse, static_cast<s32>(code.OffsetOf(ExitStub(link.pc)))});
+        region.links.Add(descriptor(link.pc), BlockRelocation{static_cast<s32>(link.offset), link.is_call ? BlockRelocationType::CallElse : BlockRelocationType::BranchElse, static_cast<s32>(code.OffsetOf(ExitStub(link.pc)))});
     }
     region.links.Finish();
 }
@@ -2949,6 +3125,9 @@ std::optional<Region> Translator::Translate(A32::LocationDescriptor entry) {
         FindFlagsAside();
         Emit();
         if (code.Finish()) {
+            for (const u32 offset : code.address_halves) {
+                region.relocations.emplace_back(Relocation{offset, LinkTarget::AddressHalf});
+            }
             break;
         }
         // Something does not reach as far as it would have to
@@ -2975,6 +3154,10 @@ std::optional<Region> Translator::Translate(A32::LocationDescriptor entry) {
     // As much as it is, and the memory it was put together in for the next one
     Region result = region;
     result.code = code.words;
+    if (config.cold_apart) {
+        result.cold_start = static_cast<u32>(code.cold_start * sizeof(u32));
+        result.across = code.across;
+    }
     return result;
 }
 

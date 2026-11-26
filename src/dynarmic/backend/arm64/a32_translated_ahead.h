@@ -29,6 +29,8 @@ struct KeptRegion {
     std::vector<std::pair<u32, u32>> guest_ranges;
     std::vector<u32> read_only_words;
     std::vector<std::pair<u32, u32>> instruction_offsets;
+    u32 cold_start = 0xFFFFFFFF;
+    std::vector<u32> across;
     /// What was in the guest's memory, range by range
     std::vector<u32> words;
 
@@ -45,6 +47,9 @@ struct KeptRegion {
             , read_only_words(std::move(region.read_only_words)) {
         instruction_offsets = std::move(region.instruction_offsets);
         instruction_offsets.shrink_to_fit();
+        cold_start = region.cold_start;
+        across = std::move(region.across);
+        across.shrink_to_fit();
         MergeRanges();
         complete = ForEachWord([&](u32 address) {
             const std::optional<u32> word = read(address);
@@ -78,7 +83,7 @@ struct KeptRegion {
     size_t MemoryUse() const {
         return sizeof(*this) + code.capacity() * 4 + relocations.capacity() * sizeof(Relocation) + links.Size() * sizeof(BlockLinks::Link)
              + entries.capacity() * sizeof(entries[0]) + guest_ranges.capacity() * 8 + read_only_words.capacity() * 4 + words.capacity() * 4
-             + instruction_offsets.capacity() * 8;
+             + instruction_offsets.capacity() * 8 + across.capacity() * 4;
     }
 
 private:

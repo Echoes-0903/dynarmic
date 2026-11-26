@@ -62,6 +62,10 @@ CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
 }
 
 const AddressSpace::PlacedCode* AddressSpace::FindPlaced(CodePtr host_pc) const {
+    const auto after_cold = std::upper_bound(placed_cold.begin(), placed_cold.end(), host_pc, [](CodePtr value, const PlacedCode& placed) { return value < placed.start; });
+    if (after_cold != placed_cold.begin() && std::prev(after_cold)->info->Holds(host_pc)) {
+        return &*std::prev(after_cold);
+    }
     const auto after = std::upper_bound(placed_code.begin(), placed_code.end(), host_pc, [](CodePtr value, const PlacedCode& placed) { return value < placed.start; });
     return after != placed_code.begin() ? &*std::prev(after) : nullptr;
 }
@@ -70,6 +74,9 @@ const EmittedBlockInfo& AddressSpace::NotePlaced(IR::LocationDescriptor location
     ASSERT(placed_code.empty() || info.entry_point > placed_code.back().start);
     block_infos.push_back(std::move(info));
     placed_code.push_back({block_infos.back().entry_point, location, &block_infos.back()});
+    if (block_infos.back().cold) {
+        placed_cold.push_back({block_infos.back().cold, location, &block_infos.back()});
+    }
     return block_infos.back();
 }
 
@@ -122,7 +129,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
             continue;
         }
         for (const auto& [entry, offset] : info.entries) {
-            if (Get(entry) == info.entry_point + offset) {
+            if (Get(entry) == info.At(offset)) {
                 invalidate_one(entry);
             }
         }
@@ -156,6 +163,8 @@ void AddressSpace::ClearCache() {
     ForgetAllEntries();
     block_entries.clear();
     placed_code.clear();
+    placed_cold.clear();
+    cold_next = cold_end = nullptr;
     block_infos.clear();
     block_references.clear();
     code.set_offset(prelude_info.end_of_prelude);
@@ -256,47 +265,92 @@ void AddressSpace::BeginPlacing() {
 void AddressSpace::EndPlacing() {
     const CodePtr end = code.xptr<CodePtr>();
     mem.invalidate(reinterpret_cast<u32*>(placing_from), static_cast<size_t>(end - placing_from));
+    for (const auto& [first, last] : placed_apart) {
+        if (first < placing_from) {
+            mem.invalidate(reinterpret_cast<u32*>(first), static_cast<size_t>(last - first));
+        }
+    }
+    placed_apart.clear();
     CodeMemory::InvalidateWords(changed_words);
     changed_words.clear();
     placing_from = nullptr;
     ProtectCodeMemory();
 }
 
-void AddressSpace::PlaceRegion(IR::LocationDescriptor handle, std::span<const u32> region_code, std::span<const Relocation> relocations, EmittedBlockInfo block_info) {
-    ASSERT(placing_from && region_code.size_bytes() < PLACING_ROOM);
+/// Room for `size` bytes that are put apart from what is put next at the end of the code, of which
+/// there are `beside`
+CodePtr AddressSpace::TakeColdRoom(size_t size, size_t beside) {
+    constexpr std::ptrdiff_t REACH = 1024 * 1024 - 64 * 1024;
+    const CodePtr end = code.xptr<CodePtr>();
+    if (!cold_next || static_cast<size_t>(cold_end - cold_next) < size || end + beside - cold_next > REACH) {
+        const size_t room = std::max(COLD_ROOM, (size + 15) & ~size_t{15});
+        cold_next = end;
+        cold_end = end + room;
+        code.set_offset(code.offset() + static_cast<std::ptrdiff_t>(room));
+    }
+    const CodePtr result = cold_next;
+    cold_next += size;
+    return result;
+}
 
+void AddressSpace::PlaceRegion(IR::LocationDescriptor handle, std::span<const u32> region_code, std::span<const Relocation> relocations, u32 cold_start, std::span<const u32> across, EmittedBlockInfo block_info) {
+    ASSERT(placing_from && region_code.size_bytes() + COLD_ROOM < PLACING_ROOM);
+
+    const size_t hot_size = std::min<size_t>(cold_start, region_code.size_bytes());
+    const size_t cold_size = region_code.size_bytes() - hot_size;
+    const CodePtr cold = cold_size != 0 ? TakeColdRoom(cold_size, hot_size) : nullptr;
     const CodePtr start = code.xptr<CodePtr>();
-    std::memcpy(start, region_code.data(), region_code.size_bytes());
-    code.set_offset(code.offset() + static_cast<std::ptrdiff_t>(region_code.size_bytes()));
+    std::memcpy(start, region_code.data(), hot_size);
+    code.set_offset(code.offset() + static_cast<std::ptrdiff_t>(hot_size));
+    if (cold) {
+        std::memcpy(cold, region_code.data() + hot_size / sizeof(u32), cold_size);
+        placed_apart.emplace_back(cold, cold + cold_size);
+    }
 
     block_info.entry_point = start;
-    block_info.size = region_code.size_bytes();
+    block_info.size = hot_size;
+    block_info.cold = cold;
+    block_info.cold_size = cold_size;
+    block_info.cold_start = cold ? cold_start : 0xFFFFFFFF;
     block_info.direct = true;
 
+    // What refers from one part to the other does so by the distance they had: behind each other
+    const std::ptrdiff_t farther = cold ? ((cold - start) - static_cast<std::ptrdiff_t>(cold_start)) / 4 : 0;
+    for (const u32 at : across) {
+        const bool from_cold = at * sizeof(u32) >= cold_start;
+        u32* const word = reinterpret_cast<u32*>(block_info.At(static_cast<std::ptrdiff_t>(at * sizeof(u32))));
+        const bool is_long = (*word & 0x7C000000) == 0x14000000;
+        const u32 shift = is_long ? 0 : 5, bits = is_long ? 26 : 19;
+        const u32 mask = (u32{1} << bits) - 1;
+        const s32 distance = static_cast<s32>(((*word >> shift) & mask) << (32 - bits)) >> (32 - bits);
+        const std::ptrdiff_t now = distance + (from_cold ? -farther : farther);
+        ASSERT(now >= -(std::ptrdiff_t{1} << (bits - 1)) && now < (std::ptrdiff_t{1} << (bits - 1)));
+        *word = (*word & ~(mask << shift)) | (static_cast<u32>(now) & mask) << shift;
+    }
+
     const EmittedBlockInfo& kept = NotePlaced(handle, std::move(block_info));
-    ResolveRelocations(start, relocations);
+    ResolveRelocations(kept, relocations);
     for (const auto& [descriptor, offset] : kept.entries) {
-        if (block_entries.insert({descriptor, start + offset}).second) {
-            RelinkForDescriptor(descriptor, start + offset);
+        if (block_entries.insert({descriptor, kept.At(offset)}).second) {
+            RelinkForDescriptor(descriptor, kept.At(offset));
         }
     }
     LinkToBlocks(kept);
-    const CodePtr handle_entry = Get(handle);
-    ASSERT(handle_entry >= start && handle_entry < start + kept.size);
+    ASSERT(kept.Holds(Get(handle)));
 }
 
 void AddressSpace::Link(const EmittedBlockInfo& block_info) {
-    ResolveRelocations(block_info.entry_point, block_info.relocations);
+    ResolveRelocations(block_info, block_info.relocations);
     LinkToBlocks(block_info);
 }
 
-void AddressSpace::ResolveRelocations(CodePtr entry_point, std::span<const Relocation> relocations) {
+void AddressSpace::ResolveRelocations(const EmittedBlockInfo& block_info, std::span<const Relocation> relocations) {
     using namespace oaknut;
     using namespace oaknut::util;
 
     for (auto [ptr_offset, target] : relocations) {
         CodeGenerator c{mem.ptr(), mem.ptr()};
-        c.set_xptr(reinterpret_cast<u32*>(entry_point + ptr_offset));
+        c.set_xptr(reinterpret_cast<u32*>(block_info.At(ptr_offset)));
 
         switch (target) {
         case LinkTarget::ReturnToDispatcher:
@@ -419,6 +473,18 @@ void AddressSpace::ResolveRelocations(CodePtr entry_point, std::span<const Reloc
         case LinkTarget::GetTicksRemaining:
             c.BL(prelude_info.get_ticks_remaining);
             break;
+        case LinkTarget::DirectExit:
+            c.B(prelude_info.direct_exit);
+            break;
+        case LinkTarget::DirectExitFlagsAside:
+            c.B(prelude_info.direct_exit_flags_aside);
+            break;
+        case LinkTarget::DirectExitToTarget:
+            c.B(prelude_info.direct_exit_to_target);
+            break;
+        case LinkTarget::AddressHalf:
+            c.dw(prelude_info.address_half);
+            break;
         case LinkTarget::DirectSlowAccess:
             c.B(prelude_info.direct_soft_access);
             break;
@@ -440,18 +506,18 @@ void AddressSpace::LinkToBlocks(const EmittedBlockInfo& block_info) {
         } else {
             references.more.push_back(&block_info);
         }
-        LinkBlockLinks(block_info.entry_point, Get(target), first, last);
+        LinkBlockLinks(block_info, Get(target), first, last);
     });
 }
 
-void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const BlockLinks::Link* first, const BlockLinks::Link* last) {
+void AddressSpace::LinkBlockLinks(const EmittedBlockInfo& block_info, const CodePtr target_ptr, const BlockLinks::Link* first, const BlockLinks::Link* last) {
     using namespace oaknut;
     using namespace oaknut::util;
 
     for (const BlockLinks::Link* link = first; link != last; link++) {
         const auto [ptr_offset, type, else_offset] = link->second;
         CodeGenerator c{mem.ptr(), mem.ptr()};
-        c.set_xptr(reinterpret_cast<u32*>(entry_point + ptr_offset));
+        c.set_xptr(reinterpret_cast<u32*>(block_info.At(ptr_offset)));
 
         switch (type) {
         case BlockRelocationType::Branch:
@@ -462,7 +528,10 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
             }
             break;
         case BlockRelocationType::BranchElse:
-            c.B((void*)(target_ptr ? target_ptr : entry_point + else_offset));
+            c.B((void*)(target_ptr ? target_ptr : block_info.At(else_offset)));
+            break;
+        case BlockRelocationType::CallElse:
+            c.BL((void*)(target_ptr ? target_ptr : block_info.At(else_offset)));
             break;
         case BlockRelocationType::MoveToScratch1:
             if (target_ptr) {
@@ -484,13 +553,13 @@ void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor,
     }
     const auto relink = [&](const EmittedBlockInfo& block_info) {
         const auto [first, last] = block_info.Links().To(target_descriptor);
-        LinkBlockLinks(block_info.entry_point, target_ptr, first, last);
+        LinkBlockLinks(block_info, target_ptr, first, last);
         if (placing_from && block_info.entry_point >= placing_from) {
             // New code, all of which the processor is told of
             return;
         }
         for (const BlockLinks::Link* link = first; link != last; link++) {
-            u32* const word = reinterpret_cast<u32*>(block_info.entry_point + link->second.code_offset);
+            u32* const word = reinterpret_cast<u32*>(block_info.At(link->second.code_offset));
             changed_words.push_back(word);
             if (link->second.type == BlockRelocationType::MoveToScratch1) {
                 changed_words.push_back(word + 1);

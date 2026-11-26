@@ -91,6 +91,14 @@ enum class LinkTarget {
     // From code of the direct translator: address in w16, value in w17 or back in w16, and
     // every other register but x30 as it was
     DirectSlowAccess,
+    /// Out of directly translated code: the program goes on at the address in W16, or at that and
+    /// with its C and V from where they were put aside, or where the register for what is in none
+    /// of the guest's says
+    DirectExit,
+    DirectExitFlagsAside,
+    DirectExitToTarget,
+    /// A word of data: the upper half of a host address of the guest's address space
+    AddressHalf,
     /// The guest's floating point mode has changed: the table of code by guest address for the
     /// new one
     RefreshEntryTable,
@@ -121,6 +129,8 @@ enum class BlockRelocationType {
     /// A branch to the target, or as long as there is no code for it to another place of the
     /// same code (else_offset)
     BranchElse,
+    /// The same as a call, which the host's processor takes note of
+    CallElse,
 };
 
 struct BlockRelocation {
@@ -180,6 +190,13 @@ struct AbsoluteRelocation {
 struct EmittedBlockInfo {
     CodePtr entry_point;
     size_t size;
+    /// Of a direct region: the part of it that is somewhere else, and where in it that begins
+    CodePtr cold = nullptr;
+    size_t cold_size = 0;
+    u32 cold_start = 0xFFFFFFFF;
+    /// Where something of it is
+    CodePtr At(std::ptrdiff_t offset) const { return offset < static_cast<std::ptrdiff_t>(cold_start) ? entry_point + offset : cold + (offset - static_cast<std::ptrdiff_t>(cold_start)); }
+    bool Holds(CodePtr ptr) const { return (ptr >= entry_point && ptr < entry_point + size) || (cold != nullptr && ptr >= cold && ptr < cold + cold_size); }
     std::vector<Relocation> relocations;
     BlockLinks block_relocations;
     /// Of a direct region: what it is, which is kept as long as this is, with its links, where it is

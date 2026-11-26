@@ -44,6 +44,10 @@ struct Region {
     /// out of the way, not any instruction's.
     std::vector<std::pair<u32, u32>> instruction_offsets;
     size_t num_instructions = 0;
+    /// Where the code begins that is seldom run (in bytes), which may be put somewhere else within
+    /// 1 MiB, and the words that refer from one side of that to the other
+    u32 cold_start = 0xFFFFFFFF;
+    std::vector<u32> across;
 };
 
 struct TranslatorConfig {
@@ -68,12 +72,19 @@ struct TranslatorConfig {
     /// The registers of DIRECT_BASES hold what they are for
     bool fixed_bases = false;
     /// Whether its time is up the program looks at where it goes backwards and where it jumps to
-    /// an address in a register, but not where that is a return or a call: between two looks it
-    /// can then only go forwards, but for what comes after a call it has come back from, which is
-    /// behind the call. (What a program does that makes addresses up, see RunWatchdog.)
+    /// an address in a register, but not where that is a return or a call (of another function):
+    /// between two looks it can then only go forwards, into functions and back behind where they
+    /// were called. (What a program does that makes addresses up, see RunWatchdog.)
     bool unlooked_returns = false;
+    /// What is seldom run is put apart from the rest
+    bool cold_apart = true;
+    /// Calls and returns of the program's are calls and returns of the host's
+    bool host_returns = true;
     /// Return addresses are loaded from behind the code and not put together in two steps
     bool literal_return_addresses = true;
+    /// The same for other constants, and those that are used as addresses as the host's
+    bool literal_constants = true;
+    bool literal_addresses = true;
     /// What a block costs in time is taken off with a block before it where that comes to the
     /// same, see FindCharges
     bool merge_time = true;
@@ -161,6 +172,10 @@ private:
 /// boundary between two pieces of code.
 /// The host register an address is in where it is in none of the guest's
 constexpr int ACCESS_BASE_SCRATCH = 4;
+/// Where the address goes that an instruction jumps to and that is in no register of the guest
+constexpr int JUMP_TARGET = 2;
+/// The program's flags as they were, of which C and V still hold (as in NZCV), see lazy_flags
+constexpr int FLAGS_ASIDE = 27;
 
 class Translator {
 public:
@@ -228,7 +243,12 @@ private:
         Assembler::Label label = 0;
         u32 ticks = 0;
         /// What was taken off for it before it is entered, and what is taken off in it
-        u32 prepaid = 0, charge = 0;
+        u32 prepaid = 0;
+        s32 charge = 0;
+        /// What of that is for the blocks of the region that come after it
+        u32 paid_after = 0;
+        /// Where code outside comes in and pays first, if that is right before the block
+        s32 entry_offset = -1;
         /// C and V are in HOST_CARRY where it begins and where it ends
         bool flags_aside_in = false, flags_aside_out = false;
     };
@@ -257,6 +277,7 @@ private:
 
     // What an instruction does to the tags
     bool AccessTagsBase(const Inst& inst) const;
+    bool IsIndexOfElements(const Inst& inst) const;
     bool AccessUsesTag(const Inst& inst) const;
     /// The register whose tag the destination takes over, with what is added to it, or -1
     int TagSource(const Inst& inst, s32& displacement) const;
@@ -268,10 +289,14 @@ private:
         u16 written;
         s8 source;
         bool tags_base, uses_tag, has_base;
+        /// A constant is loaded that is used as an address
+        bool makes_address;
         s32 displacement;
     };
     const TagInfo& TagInfoOf(const Inst& inst) const { return tag_infos[static_cast<size_t>(&inst - insts.data())]; }
     void FindTagInfos();
+    /// The word the instruction loads is one that nothing writes
+    bool LoadsConstant(const Inst& inst) const;
     bool IsPairable(const Inst& first, const Inst& second) const;
     /// Whether the two are made as one whatever the base register holds
     bool PairTagsBase(const Inst& first, const Inst& second) const;
@@ -333,16 +358,33 @@ private:
     /// as if it had faulted.
     void EmitCheck(bool load, int base, s32 offset, int index = -1, int shift = 0);
 
-    void EmitTicks(u32 ticks);
-    void EmitIndirect(int target, bool returns_or_calls);
+    void EmitTicks(s32 ticks);
+    bool FallsThrough(const Block& block) const;
+    /// To an address in a register, as what the program does there: the host's processor guesses
+    /// where a return goes by the calls there have been
+    enum class Jump {
+        Plain,
+        Call,
+        Return,
+    };
+    void EmitIndirect(int target, Jump jump);
     static bool IsReturn(const Inst& inst);
     /// A jump to an address outside, or to a block of the region
     void EmitJump(const Successor& successor);
-    Assembler::Label ExitStub(u32 pc, bool flags_aside = false);
-    void EmitLinkedJump(u32 pc);
+    /// Where the program is left, with what was paid for something else given back
+    Assembler::Label ExitStub(u32 pc, bool flags_aside = false, u32 ticks_back = 0);
+    void EmitLinkedJump(u32 pc, bool is_call = false);
     void EmitReturnAddress(u32 pc);
+    void EmitConstant(int host, u32 value);
     void EmitPairOf(const Inst& first, const Inst& second);
     bool LeavesFlagsAside(const Inst& inst, u8 live_after) const;
+    /// Of a logic operation whose carry something looks at: whether the host's flags come out as
+    /// the program's all the same (and no carry is to be put aside)
+    static bool CarryComesOut(const Inst& inst, u8 live_after);
+    static bool IsMoveShiftedLeft(const Inst& inst);
+    /// What the carry out of the shifter is, or the bit of which register
+    int ShifterCarry(const Inst& inst, u32& bit) const;
+    void PutCarryAside(const Inst& inst, u8 preserved);
     /// The host's C and V become the program's again
     void BringFlagsBack();
     void EmitFlagsBack();
@@ -376,8 +418,9 @@ private:
     std::vector<u16> given_up;
     std::vector<size_t> group, next_member;
     std::vector<int> successor_group, first_member;
-    std::vector<u8> nothing, under_way;
     std::vector<s64> amount;
+    std::vector<float> frequency, back;
+    std::vector<u32> depth;
     Tags tags{};
     /// The host's flags are those of the last floating point comparison, which the state has too
     bool fp_flags_in_host = false;
@@ -402,12 +445,14 @@ private:
     struct Stub {
         u32 pc;
         bool flags_aside;
+        u32 ticks_back;
         Assembler::Label label;
     };
     std::vector<Stub> stubs;
     struct FarJump {
         u32 pc;
         bool flags_aside;
+        u32 ticks_back;
         Assembler::Label label;
     };
     std::vector<FarJump> far_jumps;
@@ -424,12 +469,14 @@ private:
     /// Where the program goes on in another floating point mode: after which instruction
     struct ModeStub {
         u32 pc;
+        u32 ticks_back;
         Assembler::Label label;
     };
     std::vector<ModeStub> mode_stubs;
     struct PendingLink {
         u32 offset;
         u32 pc;
+        bool is_call;
     };
     std::vector<PendingLink> pending_links;
 };

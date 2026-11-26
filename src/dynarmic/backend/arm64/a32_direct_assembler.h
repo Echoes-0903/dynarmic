@@ -53,7 +53,11 @@ public:
         label_positions.clear();
         fixups.clear();
         literals.clear();
+        address_literals.clear();
+        address_halves.clear();
         first_literal = 0;
+        cold_start = ~size_t{0};
+        across.clear();
     }
 
     u32 Offset() const { return static_cast<u32>(words.size() * 4); }
@@ -68,6 +72,42 @@ public:
     void Bind(Label label) { label_positions[label] = static_cast<s64>(words.size()); }
     bool IsBound(Label label) const { return label_positions[label] >= 0; }
     u32 OffsetOf(Label label) const { return static_cast<u32>(label_positions[label] * 4); }
+
+    /// Where the upper halves of constants are that are to be host addresses of the guest's
+    /// address space, from Finish on
+    std::vector<u32> address_halves;
+
+    /// Where the code begins that is put apart (in words; all bits set: nowhere), and which words
+    /// refer from one side of that to the other, from Finish on
+    size_t cold_start = ~size_t{0};
+    std::vector<u32> across;
+    bool IsAcross(size_t from, size_t to) const { return (from < cold_start) != (to < cold_start); }
+
+    /// The shortest branches reach nothing that is put apart: those to what has not been made yet
+    /// go to a branch here instead
+    void MakeIslands() {
+        std::vector<std::pair<Label, Label>> islands;
+        const size_t count = fixups.size();
+        for (size_t i = 0; i < count; i++) {
+            if (fixups[i].kind != Kind::B14 || IsBound(fixups[i].label)) {
+                continue;
+            }
+            const Label to = fixups[i].label;
+            Label island = ~Label{0};
+            for (const auto& [from, there] : islands) {
+                if (from == to) {
+                    island = there;
+                }
+            }
+            if (island == ~Label{0}) {
+                island = NewLabel();
+                islands.emplace_back(to, island);
+                Bind(island);
+                B(to);
+            }
+            fixups[i].label = island;
+        }
+    }
 
     /// Fills in the branches and the literals. False where one does not reach.
     bool Finish() {
@@ -91,9 +131,43 @@ public:
                 words.push_back(literal.value);
             }
             words[literal.at] |= static_cast<u32>((place - literal.at) & 0x7FFFF) << 5;
+            if (IsAcross(literal.at, place)) {
+                across.push_back(static_cast<u32>(literal.at));
+            }
+        }
+        std::vector<size_t> address_places;
+        for (size_t n = 0; n < address_literals.size(); n++) {
+            const Literal& literal = address_literals[n];
+            size_t place = words.size();
+            for (size_t m = 0; m < n; m++) {
+                if (address_literals[m].value == literal.value) {
+                    place = address_places[m];
+                    break;
+                }
+            }
+            if (place == words.size()) {
+                words.push_back(literal.value);
+                address_halves.push_back(static_cast<u32>(words.size() * 4));
+                words.push_back(0);
+            }
+            address_places.push_back(place);
+            const s64 distance = static_cast<s64>(place) - static_cast<s64>(literal.at);
+            if (distance >= (1 << 18)) {
+                return false;
+            }
+            words[literal.at] |= static_cast<u32>(distance & 0x7FFFF) << 5;
+            if (IsAcross(literal.at, place)) {
+                across.push_back(static_cast<u32>(literal.at));
+            }
         }
         for (const Fixup& fixup : fixups) {
             const s64 distance = label_positions[fixup.label] - static_cast<s64>(fixup.at);
+            if (IsAcross(fixup.at, static_cast<size_t>(label_positions[fixup.label]))) {
+                across.push_back(static_cast<u32>(fixup.at));
+                if (fixup.kind == Kind::B14) {
+                    return false;
+                }
+            }
             switch (fixup.kind) {
             case Kind::B26:
                 words[fixup.at] |= static_cast<u32>(distance) & 0x3FFFFFF;
@@ -252,6 +326,8 @@ public:
         Branch((bit >> 5) << 31 | 0x36000000 | (non_zero ? 1u << 24 : 0) | (bit & 31) << 19 | Rd(rt), Kind::B14, label);
     }
     void Adr(int rd, Label label) { Branch(0x10000000 | Rd(rd), Kind::B19, label); }
+    void Bl(Label label) { Branch(0x94000000, Kind::B26, label); }
+    void Ret(int rn) { Emit(0xD65F0000 | Rn(rn)); }
     void Br(int rn) { Emit(0xD61F0000 | Rn(rn)); }
     void Blr(int rn) { Emit(0xD63F0000 | Rn(rn)); }
 
@@ -293,6 +369,12 @@ public:
     void LdrLiteralW(int rt, u32 value) {
         literals.push_back({words.size(), value});
         Emit(0x18000000 | Rd(rt));
+    }
+
+    /// A guest address, as the host's
+    void LdrLiteralAddress(int rt, u32 value) {
+        address_literals.push_back({words.size(), value});
+        Emit(0x58000000 | Rd(rt));
     }
 
     // Floating point. `d`: on doubles.
@@ -352,7 +434,7 @@ private:
 
     std::vector<s64> label_positions;
     std::vector<Fixup> fixups;
-    std::vector<Literal> literals;
+    std::vector<Literal> literals, address_literals;
     size_t first_literal = 0;
 };
 

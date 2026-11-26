@@ -358,7 +358,7 @@ void A32AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u32>&
             return boost::icl::intersects(ranges, boost::icl::discrete_interval<u32>::closed(part.first, part.second));
         });
         const CodePtr current = changed ? Get(placed.location) : nullptr;
-        if (current && current >= placed.start && current < placed.start + placed.info->size) {
+        if (current && placed.info->Holds(current)) {
             gone.insert(placed.location);
         }
     }
@@ -404,6 +404,8 @@ void A32AddressSpace::EmitPrelude() {
 
     if (TranslatesDirectly()) {
         EmitDirectAccessTrampolines();
+        EmitDirectExits();
+        prelude_info.address_half = static_cast<u32>(static_cast<u64>(*conf.fastmem_pointer) >> 32);
     }
     // The stack pointer as host address, see Direct::Translator
     const auto tag_stack_pointer = [&] {
@@ -757,6 +759,10 @@ void A32AddressSpace::EmitPrelude() {
     code.dx(mcl::bit_cast<u64>(prelude_info.return_to_dispatcher));
     code.l(l_entry_table);
     code.dx(mcl::bit_cast<u64>(&entry_table));
+    if (TranslatesDirectly()) {
+        code.l(direct_exit_dispatcher);
+        code.dx(mcl::bit_cast<u64>(prelude_info.return_to_dispatcher));
+    }
 
     prelude_info.end_of_prelude = code.offset();
 
@@ -868,6 +874,11 @@ void A32AddressSpace::PrepareDirectTranslator() {
     direct_config.entry_table = HasEntryTables();
     direct_config.fixed_bases = HasEntryTables();
     direct_config.unlooked_returns = HasEntryTables();
+    direct_config.host_returns = HasEntryTables() && (conf.direct_translation_without & 1) == 0;
+    direct_config.literal_constants = (conf.direct_translation_without & 2) == 0;
+    direct_config.literal_addresses = (conf.direct_translation_without & 4) == 0;
+    direct_config.merge_time = (conf.direct_translation_without & 8) == 0;
+    direct_config.cold_apart = (conf.direct_translation_without & 16) == 0;
     // (The register the flags are put aside in says where to look for whether to stop where that
     // is not on the stack)
     direct_config.lazy_flags = HasEntryTables();
@@ -991,7 +1002,7 @@ void A32AddressSpace::PlaceDirect(IR::LocationDescriptor handle, const std::shar
     block_info.region = region.get();
     block_info.entries = region->entries;
     block_info.instruction_offsets = region->instruction_offsets;
-    PlaceRegion(handle, region->code, region->relocations, std::move(block_info));
+    PlaceRegion(handle, region->code, region->relocations, region->cold_start, region->across, std::move(block_info));
     for (const auto& [first, last] : region->guest_ranges) {
         for (u64 page = first >> 12; page <= last >> 12; page++) {
             direct_pages[page / 64] |= u64{1} << (page % 64);
@@ -1037,7 +1048,7 @@ FakeCall A32AddressSpace::DirectFault(const EmittedBlockInfo& block_info, u64 ho
             }
             const PlacedCode& placed = *FindPlaced(block_info.entry_point);
             const CodePtr current = Get(placed.location);
-            if (current && current >= placed.start && current < placed.start + block_info.size) {
+            if (current && block_info.Holds(current)) {
                 InvalidateBasicBlocks({placed.location});
             }
         }
@@ -1274,10 +1285,26 @@ CodePtr A32AddressSpace::EmitJumpToThumb(u32 pc, u32 upper) {
 }
 
 u64 A32AddressSpace::JumpTarget(HostRegisters& registers) {
-    // Where the jump was made (LDR, BLR): the register in the load is the target's
-    u32 load;
-    std::memcpy(&load, mcl::bit_cast<const void*>(registers.x[30] - 8), sizeof(load));
-    const u32 target = static_cast<u32>(registers.x[(load >> 16) & 31]);
+    u32 target;
+    if (direct_config.host_returns) {
+        // See Direct::Translator::EmitIndirect
+        const u64 here = mcl::bit_cast<u64>(prelude_info.direct_miss);
+        if (registers.x[30] == here) {
+            target = static_cast<u32>(registers.x[PINNED_GUEST_GPR[14]]);
+        } else if (registers.x[Xscratch0.index()] == here) {
+            target = static_cast<u32>(registers.x[Direct::JUMP_TARGET]);
+            registers.x[Xscratch0.index()] = 0;
+        } else {
+            u32 load;
+            std::memcpy(&load, mcl::bit_cast<const void*>(registers.x[30] - 8), sizeof(load));
+            target = static_cast<u32>(registers.x[(load >> 16) & 31]);
+        }
+    } else {
+        // Where the jump was made (LDR, BLR): the register in the load is the target's
+        u32 load;
+        std::memcpy(&load, mcl::bit_cast<const void*>(registers.x[30] - 8), sizeof(load));
+        target = static_cast<u32>(registers.x[(load >> 16) & 31]);
+    }
     const A32JitState& context = *mcl::bit_cast<const A32JitState*>(registers.x[Xstate.index()]);
     const u32 upper = context.upper_location_descriptor;
     EntryTable& table = *EntryTableFor(upper, true);
@@ -1301,6 +1328,38 @@ u64 A32AddressSpace::JumpTarget(HostRegisters& registers) {
         table.Set(target, static_cast<u32>(mcl::bit_cast<u64>(entry_point)));
     }
     return mcl::bit_cast<u64>(entry_point);
+}
+
+/// What the ways out of directly translated code have in common. (They jump to the dispatcher,
+/// which is made later: by its place in the prelude.)
+void A32AddressSpace::EmitDirectExits() {
+    using namespace oaknut::util;
+
+    oaknut::Label l_exit, l_thumb;
+    const auto to_dispatcher = [&] {
+        code.LDR(Xscratch0, direct_exit_dispatcher);
+        code.BR(Xscratch0);
+    };
+    prelude_info.direct_exit_flags_aside = code.xptr<void*>();
+    code.MRS(Xscratch1, oaknut::SystemReg::NZCV);
+    code.BFXIL(Wscratch1, oaknut::WReg{Direct::FLAGS_ASIDE}, 0, 30);
+    code.MSR(oaknut::SystemReg::NZCV, Xscratch1);
+    prelude_info.direct_exit = code.xptr<void*>();
+    code.STR(Wscratch0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+    to_dispatcher();
+
+    prelude_info.direct_exit_to_target = code.xptr<void*>();
+    const oaknut::WReg target{Direct::JUMP_TARGET};
+    code.TBNZ(target, 0, l_thumb);
+    code.AND(Wscratch0, target, 0xFFFFFFFC);
+    code.STR(Wscratch0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+    to_dispatcher();
+    code.l(l_thumb);
+    code.AND(Wscratch0, target, 0xFFFFFFFE);
+    code.LDR(Wscratch1, Xstate, offsetof(A32JitState, upper_location_descriptor));
+    code.ORR(Wscratch1, Wscratch1, 1);
+    code.STP(Wscratch0, Wscratch1, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+    to_dispatcher();
 }
 
 void A32AddressSpace::EmitDirectAccessTrampolines() {

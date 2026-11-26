@@ -60,6 +60,8 @@ protected:
     bool TranslatesDirectly() const;
     void PrepareDirectTranslator();
     void EmitDirectAccessTrampolines();
+    void EmitDirectExits();
+    oaknut::Label direct_exit_dispatcher;
     CodePtr EmitDirect(IR::LocationDescriptor descriptor) override;
     void PlaceDirect(IR::LocationDescriptor handle, const std::shared_ptr<const Direct::KeptRegion>& region);
     FakeCall DirectFault(const EmittedBlockInfo& block_info, u64 host_pc) override;

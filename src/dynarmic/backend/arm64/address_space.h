@@ -83,7 +83,8 @@ protected:
     /// may be run: what the processor has to be told of new code it is told once for all of them.
     void BeginPlacing();
     bool HasRoomForMore() { return GetRemainingSize() >= 2 * PLACING_ROOM; }
-    void PlaceRegion(IR::LocationDescriptor handle, std::span<const u32> region_code, std::span<const Relocation> relocations, EmittedBlockInfo block_info);
+    /// `cold_start`, `across`: see Direct::Region
+    void PlaceRegion(IR::LocationDescriptor handle, std::span<const u32> region_code, std::span<const Relocation> relocations, u32 cold_start, std::span<const u32> across, EmittedBlockInfo block_info);
     void EndPlacing();
     static constexpr size_t PLACING_ROOM = 1024 * 1024;
 
@@ -107,9 +108,9 @@ protected:
     size_t GetRemainingSize();
     EmittedBlockInfo Emit(IR::Block ir_block);
     void Link(const EmittedBlockInfo& block);
-    void ResolveRelocations(CodePtr entry_point, std::span<const Relocation> relocations);
+    void ResolveRelocations(const EmittedBlockInfo& block_info, std::span<const Relocation> relocations);
     void LinkToBlocks(const EmittedBlockInfo& block);
-    void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const BlockLinks::Link* first, const BlockLinks::Link* last);
+    void LinkBlockLinks(const EmittedBlockInfo& block_info, const CodePtr target_ptr, const BlockLinks::Link* first, const BlockLinks::Link* last);
     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
 
     FakeCall FastmemCallback(u64 host_pc);
@@ -137,6 +138,15 @@ protected:
         const EmittedBlockInfo* info;
     };
     std::vector<PlacedCode> placed_code;
+    /// The parts of regions that are put apart, by where they begin
+    std::vector<PlacedCode> placed_cold;
+    /// Room for such parts, which is taken from the code memory a piece at a time: what refers to
+    /// them has to be within reach
+    static constexpr size_t COLD_ROOM = 64 * 1024;
+    CodePtr cold_next = nullptr, cold_end = nullptr;
+    /// Where such parts were put since BeginPlacing
+    std::vector<std::pair<CodePtr, CodePtr>> placed_apart;
+    CodePtr TakeColdRoom(size_t size, size_t beside);
     /// (Where one of them is stays as it is until all of them go)
     std::deque<EmittedBlockInfo> block_infos;
     const EmittedBlockInfo& NotePlaced(IR::LocationDescriptor location, EmittedBlockInfo&& info);
@@ -224,6 +234,10 @@ protected:
         void* exclusive_write_memory_128;
 
         void* direct_soft_access;
+        void* direct_exit;
+        void* direct_exit_flags_aside;
+        void* direct_exit_to_target;
+        u32 address_half;
         void* direct_slow_access;
         void* direct_miss;
         void* refresh_entry_table;

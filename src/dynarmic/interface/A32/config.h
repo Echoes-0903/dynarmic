@@ -351,6 +351,11 @@ struct UserConfig {
     /// 4 GiB with fastmem_guard_size of at least 1 MiB; without those it has no effect.
     bool translate_directly = false;
 
+    /// For measuring what something in it is worth: parts that are left out. 1: the program's calls
+    /// and returns are the host's, 2: constants that are loaded and not put together, 4: and that
+    /// are host addresses, 8: time paid ahead, 16: cold code put apart.
+    std::uint32_t direct_translation_without = 0;
+
     /// Whether that code jumps to an address in a register by a table of code by address, which is
     /// 16 GiB of the host's address space, if there is room for it: what it does without is for
     /// a host where there is not, and for testing.
