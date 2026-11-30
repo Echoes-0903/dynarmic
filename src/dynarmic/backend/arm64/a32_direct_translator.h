@@ -454,6 +454,14 @@ private:
         bool flags_aside;
         u32 ticks_back;
         Assembler::Label label;
+        /// A loop's conditional branch back, taken: the time is looked at first, and with none
+        /// left the program is left at pc (exit_flags_aside: how the flags are kept there)
+        bool look = false;
+        bool exit_flags_aside = false;
+        /// Then on to a block of the region (paying this first), not out of it
+        bool inside = false;
+        u32 pay = 0;
+        Assembler::Label block_label{};
     };
     std::vector<FarJump> far_jumps;
     struct IndirectStub {

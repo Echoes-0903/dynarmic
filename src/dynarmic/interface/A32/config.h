@@ -126,6 +126,10 @@ struct UserCallbacks : public TranslateCallbacks {
     /// and there was no translation made ahead. The location is as Jit::BlockLocation has it.
     virtual void TranslatedOnDemand(std::uint64_t /*location*/) {}
 
+    /// UserConfig::ahead_verify: a piece translated ahead was taken at pc and translated again to
+    /// compare; what differs, or nothing (the same)
+    virtual void TakenAheadCompared(std::uint32_t /*pc*/, const char* /*difference*/) {}
+
     // Timing-related callbacks
     // ticks ticks have passed
     virtual void AddTicks(std::uint64_t ticks) = 0;
@@ -364,6 +368,15 @@ struct UserConfig {
     /// Where the code the above translates is looked for first, and put when it was not there:
     /// see translated_ahead.h. It has to outlive the JIT.
     TranslatedAhead* translated_ahead = nullptr;
+
+    /// For finding a fault in code taken from there: only pieces whose entry lies in this range
+    /// are taken (the rest are translated when asked for), and with the flag none along with them.
+    std::uint32_t ahead_take_first = 0;
+    std::uint32_t ahead_take_last = 0xFFFFFFFF;
+    bool ahead_take_alone = false;
+    /// And each piece taken is translated again from the memory as it is now, with what the store
+    /// knows, and the outcome handed to UserCallbacks::TakenAheadCompared
+    bool ahead_verify = false;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;

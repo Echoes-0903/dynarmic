@@ -8,7 +8,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <string>
+
+#include <fmt/format.h>
 #include <optional>
 #include <span>
 #include <utility>
@@ -927,6 +931,10 @@ CodePtr A32AddressSpace::EmitDirect(IR::LocationDescriptor descriptor) {
     auto* const ahead = conf.translated_ahead ? &conf.translated_ahead->GetImpl() : nullptr;
     // What is kept of a location, if it is what is in memory
     const auto find = [&](IR::LocationDescriptor location) -> std::shared_ptr<const Direct::KeptRegion> {
+        const u32 pc = A32::LocationDescriptor{location}.PC();
+        if (pc < conf.ahead_take_first || pc > conf.ahead_take_last) {
+            return nullptr;
+        }
         std::shared_ptr<const Direct::KeptRegion> found = ahead->Find(location, ahead_kind);
         if (!found) {
             return nullptr;
@@ -938,7 +946,13 @@ CodePtr A32AddressSpace::EmitDirect(IR::LocationDescriptor descriptor) {
             ahead->Drop(found);
             return nullptr;
         }
-        return is_checked(*found) ? nullptr : found;
+        if (is_checked(*found)) {
+            return nullptr;
+        }
+        if (conf.ahead_verify) {
+            VerifyTaken(location, *found);
+        }
+        return found;
     };
 
     std::shared_ptr<const Direct::KeptRegion> region = ahead ? find(descriptor) : nullptr;
@@ -967,7 +981,7 @@ CodePtr A32AddressSpace::EmitDirect(IR::LocationDescriptor descriptor) {
 
     BeginPlacing();
     PlaceDirect(descriptor, region);
-    if (ahead) {
+    if (ahead && !conf.ahead_take_alone) {
         // And what it leads to, as far as there is code for that, and what that leads to: the same
         // pieces one by one would cost a way out of the program's code each, and the processor
         // would have to be told of new code each time
@@ -994,6 +1008,49 @@ CodePtr A32AddressSpace::EmitDirect(IR::LocationDescriptor descriptor) {
         ahead->placing_ns += static_cast<u64>(std::chrono::nanoseconds{now() - translated}.count());
     }
     return Get(descriptor);
+}
+
+void A32AddressSpace::VerifyTaken(IR::LocationDescriptor descriptor, const Direct::KeptRegion& taken) {
+    auto* const ahead = &conf.translated_ahead->GetImpl();
+    Direct::TranslatorConfig config = direct_config;
+    config.is_known = [&](IR::LocationDescriptor other) { return ahead->Find(other, ahead_kind) != nullptr; };
+    config.is_checked = [](u32) { return false; };
+    Direct::Translator translator{config};
+    const std::optional<Direct::Region> again = translator.Translate(A32::LocationDescriptor{descriptor});
+    const u32 pc = A32::LocationDescriptor{descriptor}.PC();
+    std::string what;
+    if (!again) {
+        what = "not translated now";
+    } else {
+        std::vector<u32> pcs_taken, pcs_now;
+        for (const auto& [offset, at] : taken.instruction_offsets) {
+            pcs_taken.push_back(at);
+        }
+        for (const auto& [offset, at] : again->instruction_offsets) {
+            pcs_now.push_back(at);
+        }
+        if (pcs_taken != pcs_now) {
+            what = fmt::format("other instructions ({} against {})", pcs_taken.size(), pcs_now.size());
+        } else if (taken.code != again->code) {
+            size_t i = 0;
+            while (i < taken.code.size() && i < again->code.size() && taken.code[i] == again->code[i]) {
+                i++;
+            }
+            u32 guest = 0;
+            for (const auto& [offset, at] : taken.instruction_offsets) {
+                if (offset <= i * 4) {
+                    guest = at;
+                }
+            }
+            what = fmt::format("code differs at word {} of {}/{} (near guest {:08x}): {:08x} against {:08x}", i, taken.code.size(), again->code.size(), guest,
+                               i < taken.code.size() ? taken.code[i] : 0, i < again->code.size() ? again->code[i] : 0);
+        } else if (taken.relocations.size() != again->relocations.size()) {
+            what = "other relocations";
+        } else if (taken.entries != again->entries) {
+            what = "other entries";
+        }
+    }
+    conf.callbacks->TakenAheadCompared(pc, what.c_str());
 }
 
 void A32AddressSpace::PlaceDirect(IR::LocationDescriptor handle, const std::shared_ptr<const Direct::KeptRegion>& region) {

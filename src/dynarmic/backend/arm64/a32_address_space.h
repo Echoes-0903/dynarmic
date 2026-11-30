@@ -64,6 +64,8 @@ protected:
     oaknut::Label direct_exit_dispatcher;
     CodePtr EmitDirect(IR::LocationDescriptor descriptor) override;
     void PlaceDirect(IR::LocationDescriptor handle, const std::shared_ptr<const Direct::KeptRegion>& region);
+    /// UserConfig::ahead_verify: what was taken against the same translated now
+    void VerifyTaken(IR::LocationDescriptor descriptor, const Direct::KeptRegion& taken);
     FakeCall DirectFault(const EmittedBlockInfo& block_info, u64 host_pc) override;
     struct HostRegisters;
     /// Carries out the access that has faulted at direct_fault_pc, or would have, with the

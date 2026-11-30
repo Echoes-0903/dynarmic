@@ -2740,7 +2740,17 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
             EnsureTagged(reg);
         }
     }
-    EmitTicks(block.charge);
+    // A loop's conditional branch back: the time is looked at once the branch has been taken
+    // back (see FarJump::look), and the program is left at its target, as the recompiler does at
+    // the end of a block. Each call of Run then makes a step at least, whatever time it is given.
+    // What is paid there for the blocks after the loop is paid only after the look, on both ways:
+    // paid before, it would be asked of every return as well, and a return with less time than
+    // that (an event soon after) would leave at the same place again without a step on, every
+    // time. (Looked at before the branch, with the program left at the branch or the comparison
+    // before it, a call with no more time than this block costs did the same.)
+    const bool pays_after_look = terminator && terminator->op == Op::B && terminator->IsConditional() &&
+                                 terminator->target <= terminator->pc && config.count_cycles;
+    EmitTicks(pays_after_look ? block.charge - static_cast<s32>(block.paid_after) : block.charge);
 
     const size_t index = static_cast<size_t>(&block - blocks.data());
     const auto go_on = [&] {
@@ -2799,13 +2809,23 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
             EmitJump(taken);
             return;
         }
-        if (backward && config.count_cycles) {
-            // Looked at before the branch, on both ways: the program is left at the branch (or
-            // at the comparison that is made with it) and comes back to it
-            code.Tbz(true, HOST_TICKS, 63, ExitStub(compare ? compare->pc : inst.pc, flags_aside, block.paid_after));
-        }
+        // (pays_after_look: what is paid for the blocks after the loop is not paid yet)
+        const bool look_back = backward && config.count_cycles;
         Assembler::Label to;
-        if (taken.block >= 0) {
+        if (look_back) {
+            // Taken back: the time is looked at out of the way, then the prepayment is made and
+            // the loop goes on (or the program goes on outside, where nothing of it is owed)
+            to = code.NewLabel();
+            FarJump jump{inst.target, flags_aside && NeedsCarryAt(taken) && taken.block < 0, 0, to};
+            jump.look = true;
+            jump.exit_flags_aside = flags_aside;
+            if (taken.block >= 0) {
+                jump.inside = true;
+                jump.pay = block.paid_after;
+                jump.block_label = blocks[static_cast<size_t>(taken.block)].label;
+            }
+            far_jumps.push_back(jump);
+        } else if (taken.block >= 0) {
             to = blocks[static_cast<size_t>(taken.block)].label;
         } else {
             to = code.NewLabel();
@@ -2834,6 +2854,10 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
             code.Tbz((inst.cond & 1) == 0, HOST_CARRY, inst.cond <= 3 ? 29 : 28, to);
         } else {
             code.BCond(inst.cond, to);
+        }
+        if (look_back) {
+            // Not taken: out of the loop, into what was paid ahead for
+            EmitTicks(static_cast<s32>(block.paid_after));
         }
         go_on();
         return;
@@ -2971,12 +2995,21 @@ void Translator::Emit() {
         code.cold_start = code.words.size();
     }
     for (size_t i = 0; i < far_jumps.size(); i++) {
-        code.Bind(far_jumps[i].label);
-        if (far_jumps[i].flags_aside) {
+        const FarJump jump = far_jumps[i];
+        code.Bind(jump.label);
+        if (jump.look) {
+            code.Tbz(true, HOST_TICKS, 63, ExitStub(jump.pc, jump.exit_flags_aside, 0));
+        }
+        if (jump.inside) {
+            EmitTicks(static_cast<s32>(jump.pay));
+            code.B(jump.block_label);
+            continue;
+        }
+        if (jump.flags_aside) {
             EmitFlagsBack();
         }
-        EmitTicks(-static_cast<s32>(far_jumps[i].ticks_back));
-        EmitLinkedJump(far_jumps[i].pc);
+        EmitTicks(-static_cast<s32>(jump.ticks_back));
+        EmitLinkedJump(jump.pc);
     }
 
     const u32 upper = static_cast<u32>(location.UniqueHash() >> 32);
