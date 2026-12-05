@@ -1600,13 +1600,13 @@ struct StoredBlockHeader {
 };
 
 // Changes with what a stored block looks like and with what the code of a block relies on
-constexpr u32 STORED_BLOCK_MAGIC = 0x36424A44;  // "DJB6"
+constexpr u32 STORED_BLOCK_MAGIC = 0x37424A44;  // "DJB7"
 /// More of them in one block than this and the block is not stored
 constexpr u32 MOST_STORED_CONSTANT_WORDS = 64;
 
 /// And with where the code expects the guest's state: a block made for one way of keeping it
 /// is of no use to a recompiler set up for another. A block says which it was made for.
-u32 StoredBlockKind(const A32::UserConfig& conf) {
+u32 StoredBlockKind(const A32::UserConfig& conf, bool translates_directly, bool has_entry_tables) {
     u32 kind = 0;
     if (conf.pin_guest_registers) {
         kind |= 1;
@@ -1644,10 +1644,13 @@ u32 StoredBlockKind(const A32::UserConfig& conf) {
     if (conf.share_host_addresses) {
         kind |= 4096;
     }
-    // (Made for registers whose upper halves are anything, and only as far as the direct
-    // translator does not go)
-    if (conf.translate_directly) {
+    // The effective direct mode changes how guest registers are held. Entry tables also
+    // change the prelude's stack layout and may fail to allocate independently.
+    if (translates_directly) {
         kind |= 8192;
+    }
+    if (has_entry_tables) {
+        kind |= 16384;
     }
     return kind;
 }
@@ -1758,7 +1761,7 @@ void A32AddressSpace::StoreInCodeCache(const IR::Block& block, const EmittedBloc
         .num_absolute_relocations = static_cast<u32>(absolute_relocations.size()),
         .code_size = static_cast<u32>(block_info.size),
         .num_fastmem_patches = static_cast<u32>(block_info.fastmem_patch_info.size()),
-        .reserved = StoredBlockKind(conf),
+        .reserved = StoredBlockKind(conf, TranslatesDirectly(), HasEntryTables()),
         .num_constant_words = static_cast<u32>(constant_words.size()),
     });
     for (const u32 address : constant_words) {
@@ -1799,6 +1802,7 @@ CodePtr A32AddressSpace::EmitFromCodeCache(IR::LocationDescriptor descriptor) {
         return nullptr;
     }
 
+    const u32 block_kind = StoredBlockKind(conf, TranslatesDirectly(), HasEntryTables());
     std::vector<u32> guest_words;
     for (size_t index = 0;; index++) {
         const std::span<const std::byte> stored = conf.code_cache->Lookup(descriptor.Value(), index);
@@ -1808,7 +1812,7 @@ CodePtr A32AddressSpace::EmitFromCodeCache(IR::LocationDescriptor descriptor) {
 
         BlockReader reader{stored};
         StoredBlockHeader header;
-        if (!reader.Read(header) || header.magic != STORED_BLOCK_MAGIC || header.reserved != StoredBlockKind(conf) || header.start_pc != A32::LocationDescriptor{descriptor}.PC()) {
+        if (!reader.Read(header) || header.magic != STORED_BLOCK_MAGIC || header.reserved != block_kind || header.start_pc != A32::LocationDescriptor{descriptor}.PC()) {
             continue;
         }
 
@@ -1831,17 +1835,17 @@ CodePtr A32AddressSpace::EmitFromCodeCache(IR::LocationDescriptor descriptor) {
         if (!ReadGuestCode(header.start_pc, header.end_pc, guest_words)) {
             continue;
         }
-        // (And the words it holds as constants)
-        bool constants_readable = true;
+        // A folded load is valid only while its address remains read-only.
+        bool constants_valid = true;
         for (const u32 address : constant_words) {
             const std::optional<u32> word = conf.callbacks->MemoryReadCode(address);
-            if (!word) {
-                constants_readable = false;
+            if (!word || !conf.callbacks->IsReadOnlyMemory(address)) {
+                constants_valid = false;
                 break;
             }
             guest_words.push_back(*word);
         }
-        if (!constants_readable) {
+        if (!constants_valid) {
             continue;
         }
         if (guest_words.size() != header.num_guest_words || std::memcmp(guest_words.data(), stored_words.data(), stored_words.size()) != 0) {
