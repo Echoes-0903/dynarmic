@@ -828,6 +828,15 @@ void Translator::FindCharges() {
         }
         if (successor_group[b] >= 0) {
             back[static_cast<size_t>(successor_group[b])] += outside * weight(b);
+            // A loop's conditional branch back pays it only once the time has been looked at (see
+            // EmitTerminator): two instructions more in every turn of the loop, the payment and a
+            // branch of its own back to the loop's head; one, the payment behind the branch, where
+            // the branch is seldom taken
+            const Inst& last = insts[blocks[b].last - 1];
+            if (last.op == Op::B && last.IsConditional() && last.target <= last.pc && blocks[b].successors.front().block >= 0) {
+                const float more = LeavesLoop(b, blocks[b].successors.front().block) ? 1.0f : 2.0f;
+                back[static_cast<size_t>(successor_group[b])] += more * weight(b);
+            }
         }
     }
 
@@ -887,6 +896,20 @@ void Translator::FindCharges() {
 bool Translator::FallsThrough(const Block& block) const {
     const Inst& last = insts[block.last - 1];
     return !last.IsBranch() || last.IsConditional() || last.op == Op::VmsrFpscr;
+}
+
+/// Whether a branch back from a block to another (-1: out of the region) leaves a loop the block is
+/// in: one whose own way back comes from further on and goes less far back. Such a branch is taken
+/// once for all the turns of that loop, and what lies behind it is what mostly runs.
+bool Translator::LeavesLoop(size_t block, int target) const {
+    for (size_t later = block + 1; later < blocks.size(); later++) {
+        for (const Successor& successor : blocks[later].successors) {
+            if (successor.block > target && successor.block <= static_cast<int>(block)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // Where C and V are put aside
@@ -2741,7 +2764,7 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
         }
     }
     // A loop's conditional branch back: the time is looked at once the branch has been taken
-    // back (see FarJump::look), and the program is left at its target, as the recompiler does at
+    // back (see the branch below), and the program is left at its target, as the recompiler does at
     // the end of a block. Each call of Run then makes a step at least, whatever time it is given.
     // What is paid there for the blocks after the loop is paid only after the look, on both ways:
     // paid before, it would be asked of every return as well, and a return with less time than
@@ -2809,13 +2832,39 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
             EmitJump(taken);
             return;
         }
+        // The program's branch, to where it goes if taken (turned round: if not taken)
+        const auto branch = [&](bool turned, Assembler::Label to) {
+            if (compare) {
+                const int rn = G(compare->rn);
+                if (compare->sub == CMP) {
+                    switch (inst.cond) {
+                    case 0:
+                    case 1:
+                        code.Cbz((inst.cond == 1) != turned, rn, to);
+                        break;
+                    case 4:
+                    case 11:
+                        code.Tbz(!turned, rn, 31, to);
+                        break;
+                    default:
+                        code.Tbz(turned, rn, 31, to);
+                        break;
+                    }
+                } else {
+                    code.Tbz((inst.cond == 1) != turned, rn, static_cast<u32>(std::countr_zero(compare->imm)), to);
+                }
+            } else if (flags_aside && IsBranchOnOneOfCV(inst)) {
+                code.Tbz(((inst.cond & 1) == 0) != turned, HOST_CARRY, inst.cond <= 3 ? 29 : 28, to);
+            } else {
+                code.BCond(turned ? inst.cond ^ 1 : inst.cond, to);
+            }
+        };
         // (pays_after_look: what is paid for the blocks after the loop is not paid yet)
-        const bool look_back = backward && config.count_cycles;
-        Assembler::Label to;
-        if (look_back) {
-            // Taken back: the time is looked at out of the way, then the prepayment is made and
-            // the loop goes on (or the program goes on outside, where nothing of it is owed)
-            to = code.NewLabel();
+        if (backward && config.count_cycles && LeavesLoop(index, taken.block)) {
+            // Seldom taken back (it leaves a loop this block is in): the time is looked at out of
+            // the way, then the prepayment is made and the program goes on at the target (in the
+            // region or outside, where nothing of it is owed). What mostly runs falls through.
+            const Assembler::Label to = code.NewLabel();
             FarJump jump{inst.target, flags_aside && NeedsCarryAt(taken) && taken.block < 0, 0, to};
             jump.look = true;
             jump.exit_flags_aside = flags_aside;
@@ -2825,40 +2874,52 @@ void Translator::EmitTerminator(Block& block, const Inst* terminator, const Inst
                 jump.block_label = blocks[static_cast<size_t>(taken.block)].label;
             }
             far_jumps.push_back(jump);
-        } else if (taken.block >= 0) {
+            branch(false, to);
+            EmitTicks(static_cast<s32>(block.paid_after));
+            go_on();
+            return;
+        }
+        if (backward && config.count_cycles) {
+            // Taken back: the time is looked at, then the prepayment is made and the loop goes on
+            // (or the program goes on outside, where nothing of it is owed). All of that is here,
+            // behind the branch turned round, so that a turn of the loop takes one branch: out of
+            // the way it took two, the second from code that lies apart from the loop's.
+            const Assembler::Label not_taken = code.NewLabel();
+            branch(true, not_taken);
+            const Assembler::Label out = ExitStub(inst.target, flags_aside, 0);
+            if (taken.block >= 0) {
+                const Assembler::Label head = blocks[static_cast<size_t>(taken.block)].label;
+                // (As far as the shortest branch reaches, with room to spare)
+                constexpr u32 NEAR = 24 * 1024;
+                if (block.paid_after == 0 && code.IsBound(head) && code.Offset() - code.OffsetOf(head) < NEAR) {
+                    code.Tbz(false, HOST_TICKS, 63, head);
+                    code.B(out);
+                } else {
+                    code.Tbz(true, HOST_TICKS, 63, out);
+                    EmitTicks(static_cast<s32>(block.paid_after));
+                    code.B(head);
+                }
+            } else {
+                code.Tbz(true, HOST_TICKS, 63, out);
+                if (flags_aside && NeedsCarryAt(taken)) {
+                    EmitFlagsBack();
+                }
+                EmitLinkedJump(inst.target);
+            }
+            code.Bind(not_taken);
+            // Not taken: out of the loop, into what was paid ahead for
+            EmitTicks(static_cast<s32>(block.paid_after));
+            go_on();
+            return;
+        }
+        Assembler::Label to;
+        if (taken.block >= 0) {
             to = blocks[static_cast<size_t>(taken.block)].label;
         } else {
             to = code.NewLabel();
             far_jumps.push_back({inst.target, flags_aside && NeedsCarryAt(taken), block.paid_after, to});
         }
-        if (compare) {
-            const int rn = G(compare->rn);
-            if (compare->sub == CMP) {
-                switch (inst.cond) {
-                case 0:
-                case 1:
-                    code.Cbz(inst.cond == 1, rn, to);
-                    break;
-                case 4:
-                case 11:
-                    code.Tbz(true, rn, 31, to);
-                    break;
-                default:
-                    code.Tbz(false, rn, 31, to);
-                    break;
-                }
-            } else {
-                code.Tbz(inst.cond == 1, rn, static_cast<u32>(std::countr_zero(compare->imm)), to);
-            }
-        } else if (flags_aside && IsBranchOnOneOfCV(inst)) {
-            code.Tbz((inst.cond & 1) == 0, HOST_CARRY, inst.cond <= 3 ? 29 : 28, to);
-        } else {
-            code.BCond(inst.cond, to);
-        }
-        if (look_back) {
-            // Not taken: out of the loop, into what was paid ahead for
-            EmitTicks(static_cast<s32>(block.paid_after));
-        }
+        branch(false, to);
         go_on();
         return;
     }

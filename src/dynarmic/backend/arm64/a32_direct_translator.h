@@ -360,6 +360,7 @@ private:
 
     void EmitTicks(s32 ticks);
     bool FallsThrough(const Block& block) const;
+    bool LeavesLoop(size_t block, int target) const;
     /// To an address in a register, as what the program does there: the host's processor guesses
     /// where a return goes by the calls there have been
     enum class Jump {
@@ -454,8 +455,9 @@ private:
         bool flags_aside;
         u32 ticks_back;
         Assembler::Label label;
-        /// A loop's conditional branch back, taken: the time is looked at first, and with none
-        /// left the program is left at pc (exit_flags_aside: how the flags are kept there)
+        /// A conditional branch back that is seldom taken (LeavesLoop), taken: the time is looked
+        /// at first, and with none left the program is left at pc (exit_flags_aside: how the
+        /// flags are kept there)
         bool look = false;
         bool exit_flags_aside = false;
         /// Then on to a block of the region (paying this first), not out of it
